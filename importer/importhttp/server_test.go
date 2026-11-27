@@ -3,6 +3,7 @@ package importhttp
 import (
 	"crypto/rand"
 	"iter"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"sync/atomic"
@@ -127,6 +128,18 @@ func TestServerCloseStopsParts(t *testing.T) {
 // TestServerRefusesWhileClosing checks that a request that reaches the
 // handler once Close has started is refused with 503, which a reader
 // retries
+// TestServerCloseWithoutServe checks that Close frees the address of a
+// server that never served
+func TestServerCloseWithoutServe(t *testing.T) {
+	s, err := Listen("127.0.0.1:0", http.NotFoundHandler())
+	require.NoError(t, err)
+	addr := s.Addr().String()
+	require.NoError(t, s.Close())
+	l, err := net.Listen("tcp", addr)
+	require.NoError(t, err)
+	require.NoError(t, l.Close())
+}
+
 func TestServerRefusesWhileClosing(t *testing.T) {
 	s, _, _ := testServer(t, testEntries(1))
 	require.NoError(t, s.Close())

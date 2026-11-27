@@ -2,6 +2,7 @@ package importhttp
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net"
 	"net/http"
@@ -98,6 +99,7 @@ func (s *Server) Serve() error {
 // is stopped after closeTimeout by closing its connection, which fails its
 // write. Close returns once every request has returned, so the sender's
 // stores can be closed after it. The readers request those parts again.
+// Close also frees the address of a server that never served.
 func (s *Server) Close() error {
 	s.mu.Lock()
 	s.closing = true
@@ -112,5 +114,9 @@ func (s *Server) Close() error {
 		err = s.server.Close()
 	}
 	s.requests.Wait()
+	// Shutdown closes the listener only once Serve has taken it
+	if lerr := s.listener.Close(); !errors.Is(lerr, net.ErrClosed) {
+		err = errors.Join(err, lerr)
+	}
 	return err
 }
