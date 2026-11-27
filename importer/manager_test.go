@@ -200,18 +200,24 @@ func (t *testTarget) requireHas(tb testing.TB, entries []importer.Entry) {
 }
 
 // testProgressCheck returns a progress function that checks that every
-// entry before each progress is in the target, and that the progress never
-// goes back
-func testProgressCheck(t *testing.T, src *testSource, dst *testTarget, calls *atomic.Int64) func([]byte) error {
+// entry before each progress, or every entry once done, is in the target,
+// and that the progress never goes back
+func testProgressCheck(t *testing.T, src *testSource, dst *testTarget, calls *atomic.Int64) func([]byte, bool) error {
 	var last []byte
-	return func(progress []byte) error {
+	var wasDone bool
+	return func(progress []byte, done bool) error {
 		calls.Add(1)
-		assert.GreaterOrEqual(t, bytes.Compare(progress, last), 0, "the progress went back")
-		last = progress
+		if done {
+			assert.Nil(t, progress)
+		} else {
+			assert.False(t, wasDone, "a progress after done")
+			assert.GreaterOrEqual(t, bytes.Compare(progress, last), 0, "the progress went back")
+		}
+		last, wasDone = progress, done
 		dst.mu.Lock()
 		defer dst.mu.Unlock()
 		for _, e := range src.snapshot() {
-			if bytes.Compare(e.Key, progress) >= 0 {
+			if !done && bytes.Compare(e.Key, progress) >= 0 {
 				break
 			}
 			_, ok := dst.entries[string(e.Key)]
@@ -386,9 +392,70 @@ func TestKindManagerProgressError(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		src := &testSource{entries: testEntries(1000)}
 		m := importer.NewKindManager(testKind, src, newTestTarget(),
-			importer.WithProgress(func([]byte) error { return errors.New("no disk") }))
+			importer.WithProgress(func([]byte, bool) error { return errors.New("no disk") }))
 		require.ErrorContains(t, m.Run(t.Context()), "no disk")
 	})
+}
+
+// TestKindManagerDoneError checks that a kind whose done report fails
+// stops with that error, and that the done report comes last
+func TestKindManagerDoneError(t *testing.T) {
+	// The done report comes from Run's loop or from its last report after
+	// the workers exit, as the loop's select picks; each run takes one
+	for range 50 {
+		src := &testSource{entries: testEntries(200)}
+		dst := newTestTarget()
+		var calls atomic.Int64
+		check := testProgressCheck(t, src, dst, &calls)
+		var dones int
+		m := importer.NewKindManager(testKind, src, dst, importer.WithWorkers(4), importer.WithStagger(0),
+			importer.WithProgress(func(p []byte, done bool) error {
+				if err := check(p, done); err != nil || !done {
+					return err
+				}
+				dones++
+				return errors.New("no disk")
+			}))
+		require.ErrorContains(t, m.Run(t.Context()), "no disk")
+		require.Positive(t, dones)
+		dst.requireHas(t, src.entries)
+	}
+}
+
+// TestKindManagerProgressAtStop checks that a kind that stops with an
+// error reports the progress up to the part that failed, also when the
+// workers wrote while Run was busy with an earlier report
+func TestKindManagerProgressAtStop(t *testing.T) {
+	entries := testEntries(1000)
+	// Each run has the failure and a pending report race in Run's select;
+	// a Run that drops the pending report passes a run by chance
+	for range 20 {
+		src := &testSource{entries: entries}
+		var failAt, last []byte
+		failed := make(chan struct{})
+		// The open of the first part from entries[500] on fails. The
+		// source's part starts, unlike its entry keys, end with a zero
+		// byte; the hook sees both.
+		src.fail = func(start []byte) error {
+			if !bytes.HasSuffix(start, []byte{0}) || bytes.Compare(start, entries[500].Key) < 0 {
+				return nil
+			}
+			failAt = slices.Clone(start)
+			close(failed)
+			return importer.PermanentError(errors.New("broken"))
+		}
+		m := importer.NewKindManager(testKind, src, newTestTarget(), importer.WithWorkers(1), importer.WithStagger(0),
+			importer.WithProgress(func(p []byte, done bool) error {
+				// The first report waits while the worker writes on
+				// until its part fails
+				<-failed
+				assert.False(t, done)
+				last = slices.Clone(p)
+				return nil
+			}))
+		require.ErrorContains(t, m.Run(t.Context()), "broken")
+		require.Equal(t, failAt, last)
+	}
 }
 
 // TestKindManagerPartialStops checks that parts that stop partially resume
@@ -399,16 +466,28 @@ func TestKindManagerPartialStops(t *testing.T) {
 	dst := newTestTarget()
 	var calls atomic.Int64
 	check := testProgressCheck(t, src, dst, &calls)
+	// Each open waits until Run has reported the writes before it, so that
+	// writes close together do not share a report
+	src.fail = func([]byte) error {
+		for calls.Load() < src.opens.Load()-1 {
+			time.Sleep(time.Millisecond)
+		}
+		return nil
+	}
 	var progress []string
+	var done bool
 	m := importer.NewKindManager(testKind, src, dst, importer.WithWorkers(1), importer.WithStagger(0),
-		importer.WithProgress(func(p []byte) error {
-			if len(progress) == 0 || progress[len(progress)-1] != string(p) {
+		importer.WithProgress(func(p []byte, d bool) error {
+			if d {
+				done = true
+			} else if len(progress) == 0 || progress[len(progress)-1] != string(p) {
 				progress = append(progress, string(p))
 			}
-			return check(p)
+			return check(p, d)
 		}))
 	require.NoError(t, m.Run(t.Context()))
 	dst.requireHas(t, src.entries)
+	require.True(t, done)
 	// With one worker, each open but the last, a part's or a resume's,
 	// moves the progress
 	require.EqualValues(t, src.opens.Load()-1, len(progress))
@@ -727,6 +806,11 @@ func TestKindManagerStats(t *testing.T) {
 		time.Sleep(500 * time.Millisecond)
 		st := m.Stats()
 		require.Equal(t, importer.KindStats{Kind: testKind, Workers: 3, WorkersRunning: 3, PartsInFlight: 3}, st)
+		// Once parts are written, the workers hold only their next ones
+		for m.Stats().PartsWritten < 6 {
+			time.Sleep(100 * time.Millisecond)
+		}
+		require.LessOrEqual(t, m.Stats().PartsInFlight, int64(3))
 
 		// Workers over a lower number run until they finish their parts
 		require.NoError(t, m.SetWorkers(1))

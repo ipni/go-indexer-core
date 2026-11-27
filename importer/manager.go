@@ -38,7 +38,7 @@ type managerConfig struct {
 	stagger     time.Duration
 	minBackoff  time.Duration
 	maxBackoff  time.Duration
-	progress    func([]byte) error
+	progress    func(start []byte, done bool) error
 }
 
 // ManagerOption sets an option of NewKindManager
@@ -69,15 +69,21 @@ func WithStagger(d time.Duration) ManagerOption {
 	return func(c *managerConfig) { c.stagger = d }
 }
 
-// WithProgress sets a function that the manager calls with the kind's
-// progress each time a part, or a part's stretch up to a partial stop, is
-// written: the lowest start still registered. Every entry before it is
-// written, so a later run can start there (see WithStart). The calls are
-// serialized and each has the current progress, so a later call never
-// reports an older progress. The function makes the target's writes
-// durable before it stores the progress (see Target.Sync). An error from it
-// stops the kind.
-func WithProgress(f func(start []byte) error) ManagerOption {
+// WithProgress sets a function that Run calls with the kind's progress
+// after a part, or a part's stretch up to a partial stop, is written: the
+// lowest start still registered. Every entry before it is written, so a
+// later run can start there (see WithStart). Once every part is written,
+// done is set and start is nil: the kind is done. Run makes the calls one
+// at a time while the workers go on copying, so writes close together may
+// give one call, and a later call never reports an older progress. The
+// function makes the target's writes durable before it stores the
+// progress (see Target.Sync). An error from it stops the kind.
+//
+// Run calls the function once more after the workers have exited, so the
+// stored progress ends where they stopped: done when the kind is done,
+// which may be reported twice. When that call fails, Run returns its error
+// if the kind was done, and the error that stopped the kind otherwise.
+func WithProgress(f func(start []byte, done bool) error) ManagerOption {
 	return func(c *managerConfig) { c.progress = f }
 }
 
@@ -127,10 +133,20 @@ type KindManager struct {
 	// done is closed when no part is registered: the kind is done
 	done chan struct{}
 
-	// ctx and fail are those of the running Run, nil before it. Run sets
-	// them before it starts a worker, and they do not change after.
-	ctx  context.Context
-	fail context.CancelCauseFunc
+	// ctx is the running Run's context, which the workers run with, nil
+	// before it. Run sets it before it starts a worker, and it does not
+	// change after.
+	ctx context.Context
+
+	// progressed holds a signal that a worker wrote a part or a stretch of
+	// one since Run last reported the progress. Writes close together give
+	// one signal.
+	progressed chan struct{}
+
+	// failed holds the error of the first worker that failed; the errors
+	// of the workers that fail after it are dropped, as Run stops on the
+	// first.
+	failed chan error
 
 	// state is the stage of the manager's one run
 	state runState
@@ -148,12 +164,6 @@ type KindManager struct {
 
 	// workersFinished waits for the workers to return
 	workersFinished sync.WaitGroup
-
-	// progressMu serializes the calls of cfg.progress, so that a later
-	// call never reports an older progress. It is not mu: the progress
-	// function syncs the target and stores the progress, and the workers
-	// must not wait for that to register and unregister parts.
-	progressMu sync.Mutex
 
 	// The counters of Stats
 	partsInFlight, partsWritten, entries, bytes, retries atomic.Int64
@@ -229,6 +239,8 @@ func NewKindManager(kind Kind, src Source, dst Target, opts ...ManagerOption) *K
 		starts:           make(chan *managedPart, 1),
 		done:             make(chan struct{}),
 		workersChanged:   make(chan struct{}),
+		progressed:       make(chan struct{}, 1),
+		failed:           make(chan error, 1),
 	}
 }
 
@@ -238,36 +250,72 @@ func NewKindManager(kind Kind, src Source, dst Target, opts ...ManagerOption) *K
 // ctx's. A manager runs once; Run called again returns an error. Run
 // refuses to start with a number of workers out of SetWorkers's range.
 func (m *KindManager) Run(ctx context.Context) error {
-	ctx, fail := context.WithCancelCause(ctx)
-	defer fail(nil)
-	m.mu.Lock()
-	if m.state != notStarted {
-		m.mu.Unlock()
-		return errors.New("the kind manager has already run")
-	}
-	if err := checkWorkers(m.targetWorkersCnt); err != nil {
-		m.mu.Unlock()
+	ctx, cancelWorkers := context.WithCancelCause(ctx)
+	defer cancelWorkers(nil)
+
+	// Initialize workers
+	if err := func() error {
+		m.mu.Lock()
+		defer m.mu.Unlock()
+
+		if m.state != notStarted {
+			return errors.New("the kind manager has already run")
+		}
+		if err := checkWorkers(m.targetWorkersCnt); err != nil {
+			return err
+		}
+		m.state = running
+		m.ctx = ctx
+		m.enqueue(m.cfg.start)
+		m.setWorkers(m.targetWorkersCnt)
+
+		return nil
+	}(); err != nil {
 		return err
 	}
-	m.state = running
-	m.ctx, m.fail = ctx, fail
-	m.enqueue(m.cfg.start)
-	m.setWorkers(m.targetWorkersCnt)
-	m.mu.Unlock()
 
-	var err error
-	select {
-	case <-m.done:
-	case <-ctx.Done():
-		err = context.Cause(ctx)
-	}
+	// Watch the progress updates and error reports, loops until we're done
+	err := func() error {
+		for {
+			select {
+			case <-m.done:
+				// Successful exit
+				return nil
+
+			case <-ctx.Done():
+				// Context cancelled
+				return context.Cause(ctx)
+
+			case err := <-m.failed:
+				// Worker failed and can't recover
+				return err
+
+			case <-m.progressed:
+				// Progress updated, report it
+				if err := m.reportProgress(); err != nil {
+					return err
+				}
+			}
+		}
+	}()
+
 	// Cancelling the run makes the idle workers exit. No worker starts
 	// after this, so that Wait does not race a new one.
 	m.mu.Lock()
 	m.state = stopped
 	m.mu.Unlock()
-	fail(err)
+
+	// Shutdown all the workers still running and wait for them to exit
+	cancelWorkers(err)
 	m.workersFinished.Wait()
+
+	// Store the progress the workers reached, also when the kind stopped
+	// early: best effort then, as a failure leaves an older progress, from
+	// which a later run copies a little more again
+	if rerr := m.reportProgress(); err == nil {
+		err = rerr
+	}
+
 	return err
 }
 
@@ -334,53 +382,62 @@ func (m *KindManager) setWorkers(n int) {
 // kind is done, or the number of workers drops to id or below. It first
 // waits delay.
 func (m *KindManager) work(ctx context.Context, id int, delay time.Duration) {
-	// clearRunning clears the worker's running mark when it returns because
-	// the run ends. A worker over the number clears it in the lock that
-	// sees it over, instead.
-	clearRunning := func() {
-		m.mu.Lock()
-		m.workerRunning[id] = false
-		m.mu.Unlock()
-	}
+	isRunning := true
+	defer func() {
+		if isRunning {
+			m.mu.Lock()
+			defer m.mu.Unlock()
+
+			m.workerRunning[id], isRunning = false, false
+		}
+	}()
 
 	// The delay spreads the starts of new workers over time
 	select {
-	case <-time.After(delay):
 	case <-ctx.Done():
-		clearRunning()
 		return
+	case <-time.After(delay):
 	}
 
 	for {
 		// The worker exits in the same lock that sees it over the number,
 		// so a SetWorkers after it starts a new one
-		m.mu.Lock()
-		if id >= m.targetWorkersCnt {
-			m.workerRunning[id] = false
-			m.mu.Unlock()
+		workersChanged := func() chan struct{} {
+			m.mu.Lock()
+			defer m.mu.Unlock()
+
+			if id >= m.targetWorkersCnt {
+				// Note setting worker running here is important to ensure
+				// we're doing this within a single mutex lock
+				m.workerRunning[id], isRunning = false, false
+				return nil
+			}
+
+			return m.workersChanged
+		}()
+		if workersChanged == nil {
 			return
 		}
-		changed := m.workersChanged
-		m.mu.Unlock()
 
 		select {
 		case <-ctx.Done():
-			clearRunning()
 			return
 
-		case <-changed:
+		case <-workersChanged:
 			// if change signal is received, the number of workers has changed,
 			// go over the check at the beginning of the loop again to see if
 			// this worker should still be running
 
 		case p := <-m.starts:
-			m.partsInFlight.Add(1)
-			err := m.copyPart(ctx, p)
-			m.partsInFlight.Add(-1)
-			if err != nil {
-				// part failure at this level means that all the workers should stop
-				m.fail(err)
-				clearRunning()
+			if err := func() error {
+				m.partsInFlight.Add(1)
+				defer m.partsInFlight.Add(-1)
+
+				return m.copyPart(ctx, p)
+			}(); err != nil {
+				// Failed to process part, no point in continuing
+				// since the whole machinery will be stopped now
+				m.signalError(err)
 				return
 			}
 		}
@@ -416,16 +473,15 @@ func (m *KindManager) copyPart(ctx context.Context, p *managedPart) error {
 		switch {
 		case err == nil:
 			// Part finished successfully
-			return m.reportProgress()
+			m.signalProgressUpdate()
+			return nil
 
 		case errors.As(err, &partial):
 			// The stretch before the stop is written; the rest of the
 			// part starts at its resume cursor
 			start = partial.Resume
 			failingSince, backoff = time.Time{}, m.cfg.minBackoff
-			if err := m.reportProgress(); err != nil {
-				return err
-			}
+			m.signalProgressUpdate()
 			continue
 
 		case ctx.Err() != nil:
@@ -529,22 +585,42 @@ func (m *KindManager) copyOnce(ctx context.Context, p *managedPart, start, end [
 	return end, nil
 }
 
-// reportProgress calls the progress function with the current progress
+func (m *KindManager) signalError(err error) {
+	select {
+	case m.failed <- err:
+	default:
+	}
+}
+
+// signalProgressUpdate tells Run that the progress may have moved, without
+// waiting for it to report
+func (m *KindManager) signalProgressUpdate() {
+	select {
+	case m.progressed <- struct{}{}:
+	default:
+	}
+}
+
+// reportProgress calls the progress function with the current progress,
+// or with done once no part is registered. Only Run calls it.
 func (m *KindManager) reportProgress() error {
 	if m.cfg.progress == nil {
 		return nil
 	}
-	m.progressMu.Lock()
-	defer m.progressMu.Unlock()
-	m.mu.Lock()
-	if len(m.parts) == 0 {
-		// The kind is done, which Run returns
-		m.mu.Unlock()
-		return nil
-	}
-	progress := m.parts[0].start
-	m.mu.Unlock()
-	return m.cfg.progress(progress)
+
+	// The lock is not held while the progress function syncs the target
+	// and stores the progress: the workers register and unregister parts
+	// meanwhile
+	return m.cfg.progress(func() ([]byte, bool) {
+		m.mu.Lock()
+		defer m.mu.Unlock()
+
+		if len(m.parts) == 0 {
+			// Every part is written: the kind is done
+			return nil, true
+		}
+		return m.parts[0].start, false
+	}())
 }
 
 // untilPartial yields the entries until a *PartialError, which it stores
