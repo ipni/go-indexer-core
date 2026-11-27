@@ -138,8 +138,11 @@ func fromWireEntry(
 // Sync implements importer.Target with a synced write of an empty record
 // to Pebble's write-ahead log. The log is written in order, so the fsync
 // makes every batch committed before it durable. Unlike Flush, it writes no
-// sstable: the data stays in the memtable and the log. It relies on the
-// write-ahead log, which a store opened with DisableWAL does not have.
+// sstable: the data stays in the memtable and the log. A store opened with
+// DisableWAL has no log, so Sync flushes its memtables to sstables instead.
 func (s *store) Sync() error {
+	if s.disableWAL {
+		return s.db.Flush()
+	}
 	return s.db.LogData(nil, pebble.Sync)
 }

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"iter"
 	"math/rand/v2"
 	"slices"
@@ -191,9 +192,20 @@ func TestStreamTargetRewrites(t *testing.T) {
 	require.Equal(t, testExpectedWire(t, s, importer.KindMultihashes), []importer.Entry{{Key: mh, Value: b}})
 }
 
+// TestStreamTargetSyncSurvivesCrash checks that the writes before Sync
+// survive a crash and the writes after it do not, with and without a
+// write-ahead log
 func TestStreamTargetSyncSurvivesCrash(t *testing.T) {
+	for _, disableWAL := range []bool{false, true} {
+		t.Run(fmt.Sprint("DisableWAL=", disableWAL), func(t *testing.T) {
+			testStreamTargetSyncSurvivesCrash(t, disableWAL)
+		})
+	}
+}
+
+func testStreamTargetSyncSurvivesCrash(t *testing.T, disableWAL bool) {
 	fs := vfs.NewCrashableMem()
-	vs, err := New("/db", &pebble.Options{FS: fs})
+	vs, err := New("/db", &pebble.Options{FS: fs, DisableWAL: disableWAL})
 	require.NoError(t, err)
 	target, ok := any(vs).(importer.Target)
 	require.True(t, ok)
@@ -208,7 +220,7 @@ func TestStreamTargetSyncSurvivesCrash(t *testing.T) {
 	crashed := fs.CrashClone(vfs.CrashCloneCfg{UnsyncedDataPercent: 0})
 	require.NoError(t, vs.Close())
 
-	reopened, err := New("/db", &pebble.Options{FS: crashed})
+	reopened, err := New("/db", &pebble.Options{FS: crashed, DisableWAL: disableWAL})
 	require.NoError(t, err)
 	defer func() { require.NoError(t, reopened.Close()) }()
 	require.Equal(t, []importer.Entry{synced}, testExpectedWire(t, reopened.(*store), importer.KindMultihashes))

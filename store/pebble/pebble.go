@@ -44,6 +44,8 @@ type store struct {
 	comparer      *pebble.Comparer
 	cancelMetrics context.CancelFunc
 	metering      *meteringRunner
+	// disableWAL is set for a store opened without a write-ahead log
+	disableWAL bool
 }
 
 // New instantiates a new instance of a store backed by Pebble.
@@ -79,6 +81,7 @@ func New(path string, opts *pebble.Options, o ...Option) (indexer.Interface, err
 		provLock:      newProvidersLock(),
 		comparer:      opts.Comparer,
 		cancelMetrics: cancelFunc,
+		disableWAL:    opts.DisableWAL,
 	}
 
 	go metrics.ObservePebbleMetrics(metricsContext, metricsReportingInterval, db)
