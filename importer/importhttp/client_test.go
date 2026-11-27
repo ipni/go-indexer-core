@@ -88,6 +88,54 @@ func TestClientReadsParts(t *testing.T) {
 	require.Greater(t, len(parts), 10, "the sender's part size makes many parts")
 }
 
+// TestClientKeyLimit checks that a sender drops the keys over its limit,
+// and that a client with a lower limit than its sender refuses a longer key
+// or part end as a permanent error
+func TestClientKeyLimit(t *testing.T) {
+	long := bytes.Repeat([]byte{'b'}, 100)
+	entries := []importer.Entry{{Key: []byte("a"), Value: []byte("1")}, {Key: long, Value: []byte("2")}, {Key: []byte("c"), Value: []byte("3")}}
+	newClient := func(t *testing.T, src importer.Source, senderLimit, clientLimit int) importer.Source {
+		srv := httptest.NewServer(testNewSender(t, map[importer.Kind]importer.Source{importer.KindSync: src}, WithSenderMaxKeyBytes(senderLimit)))
+		t.Cleanup(srv.Close)
+		c, err := NewClient(srv.URL, testToken, WithHTTPClient(srv.Client()), WithClientMaxKeyBytes(clientLimit))
+		require.NoError(t, err)
+		return c
+	}
+
+	t.Run("dropped by the sender", func(t *testing.T) {
+		c := newClient(t, &testSource{entries: entries}, 50, 50)
+		_, stream, err := c.OpenStream(t.Context(), importer.KindSync, nil, nil, 0)
+		require.NoError(t, err)
+		got, err := testReadStream(t, stream)
+		require.NoError(t, err)
+		require.Equal(t, []importer.Entry{entries[0], entries[2]}, got)
+	})
+
+	t.Run("key refused by the client", func(t *testing.T) {
+		c := newClient(t, &testSource{entries: entries}, 200, 50)
+		_, stream, err := c.OpenStream(t.Context(), importer.KindSync, nil, nil, 0)
+		require.NoError(t, err)
+		got, err := testReadStream(t, stream)
+		require.Equal(t, entries[:1], got)
+		require.ErrorContains(t, err, "over the limit of 50")
+		require.True(t, importer.IsPermanent(err), "%v", err)
+	})
+
+	t.Run("end refused by the client", func(t *testing.T) {
+		c := newClient(t, &testSource{entries: entries[:1], end: long}, 200, 50)
+		_, _, err := c.OpenStream(t.Context(), importer.KindSync, nil, nil, 0)
+		require.ErrorContains(t, err, "an end of 100 bytes, over the limit of 51")
+		require.True(t, importer.IsPermanent(err), "%v", err)
+	})
+
+	t.Run("bad limits", func(t *testing.T) {
+		_, err := NewSender(map[importer.Kind]importer.Source{}, testToken, WithSenderMaxKeyBytes(0))
+		require.ErrorContains(t, err, "must be positive")
+		_, err = NewClient("http://localhost:1", testToken, WithClientMaxKeyBytes(0))
+		require.ErrorContains(t, err, "must be positive")
+	})
+}
+
 func TestClientErrors(t *testing.T) {
 	sources := map[importer.Kind]importer.Source{
 		importer.KindAdProcessed:  &testSource{openErr: importer.PermanentError(errors.New("frozen"))},

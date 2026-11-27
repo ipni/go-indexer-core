@@ -96,7 +96,7 @@ func TestSenderParts(t *testing.T) {
 	require.Equal(t, http.StatusOK, w.Code)
 	_, ok := w.Result().Header[endHeader]
 	require.False(t, ok)
-	got, err := testReadAll(readBody(w.Body))
+	got, err := testReadAll(readBody(w.Body, DefaultMaxKeyBytes))
 	require.NoError(t, err)
 	require.Equal(t, entries, got)
 
@@ -105,7 +105,7 @@ func TestSenderParts(t *testing.T) {
 	w = testPost(t, h, importer.KindSync, partRequest{Start: entries[10].Key})
 	require.Equal(t, http.StatusOK, w.Code)
 	require.Equal(t, base64.RawURLEncoding.EncodeToString(entries[30].Key), w.Header().Get(endHeader))
-	got, err = testReadAll(readBody(w.Body))
+	got, err = testReadAll(readBody(w.Body, DefaultMaxKeyBytes))
 	require.NoError(t, err)
 	require.Equal(t, entries[10:30], got)
 	require.EqualValues(t, 100, src.sizeHint, "the sender's part size reaches the source")
@@ -114,7 +114,7 @@ func TestSenderParts(t *testing.T) {
 	w = testPost(t, h, importer.KindSync, partRequest{Start: entries[5].Key, End: entries[8].Key})
 	require.Equal(t, http.StatusOK, w.Code)
 	require.Equal(t, base64.RawURLEncoding.EncodeToString(entries[8].Key), w.Header().Get(endHeader))
-	got, err = testReadAll(readBody(w.Body))
+	got, err = testReadAll(readBody(w.Body, DefaultMaxKeyBytes))
 	require.NoError(t, err)
 	require.Equal(t, entries[5:8], got)
 }
@@ -143,7 +143,7 @@ func TestSenderEndsInTrailer(t *testing.T) {
 			h := testNewSender(t, map[importer.Kind]importer.Source{importer.KindSync: &testSource{entries: entries, endErr: tc.err}})
 			w := testPost(t, h, importer.KindSync, partRequest{})
 			require.Equal(t, http.StatusOK, w.Code)
-			got, err := testReadAll(readBody(w.Body))
+			got, err := testReadAll(readBody(w.Body, DefaultMaxKeyBytes))
 			require.Equal(t, entries, got)
 			tc.check(t, err)
 		})
@@ -242,7 +242,7 @@ func TestSenderNoWriteTimeout(t *testing.T) {
 	require.NoError(t, err)
 	defer resp.Body.Close()
 	require.Equal(t, http.StatusOK, resp.StatusCode)
-	got, err := testReadAll(readBody(resp.Body))
+	got, err := testReadAll(readBody(resp.Body, DefaultMaxKeyBytes))
 	require.NoError(t, err)
 	require.Equal(t, entries, got)
 }

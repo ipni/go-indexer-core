@@ -68,7 +68,7 @@ func TestSenderCompresses(t *testing.T) {
 	plain := post("")
 	plainLen := plain.Body.Len()
 	require.Empty(t, plain.Header().Get("Content-Encoding"))
-	got, err := testReadAll(readBody(plain.Body))
+	got, err := testReadAll(readBody(plain.Body, DefaultMaxKeyBytes))
 	require.NoError(t, err)
 	require.Equal(t, entries, got)
 
@@ -78,7 +78,7 @@ func TestSenderCompresses(t *testing.T) {
 	d, err := newDecoder(compressed.Body)
 	require.NoError(t, err)
 	defer d.Close()
-	got, err = testReadAll(readBody(d))
+	got, err = testReadAll(readBody(d, DefaultMaxKeyBytes))
 	require.NoError(t, err)
 	require.Equal(t, entries, got)
 }
@@ -119,7 +119,7 @@ func TestClientCompressed(t *testing.T) {
 func TestClientBodies(t *testing.T) {
 	entries := testEntries(100)
 	var plain bytes.Buffer
-	_, _, err := writeBody(&plain, testSeq(entries, nil))
+	_, _, err := writeBody(&plain, testSeq(entries, nil), DefaultMaxKeyBytes, nil)
 	require.NoError(t, err)
 	var compressed bytes.Buffer
 	enc, err := newEncoder(&compressed)

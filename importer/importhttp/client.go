@@ -23,7 +23,8 @@ import (
 const maxErrorBytes = 4 << 10
 
 type clientConfig struct {
-	httpClient *http.Client
+	httpClient  *http.Client
+	maxKeyBytes int
 }
 
 // ClientOption sets an option of NewClient
@@ -42,9 +43,21 @@ func WithHTTPClient(c *http.Client) ClientOption {
 
 // client is an importer.Source whose parts come from a sender over HTTP
 type client struct {
-	baseURL    *url.URL
-	httpClient *http.Client
-	token      string
+	baseURL     *url.URL
+	httpClient  *http.Client
+	token       string
+	maxKeyBytes int
+}
+
+// WithClientMaxKeyBytes sets the limit on the bytes of a key that the
+// client reads, DefaultMaxKeyBytes by default. A longer key, or a part end
+// or Resume cursor more than one byte longer, is a permanent error: a
+// sender that sends one would send it again. It must be at least the
+// sender's limit (see WithSenderMaxKeyBytes).
+func WithClientMaxKeyBytes(n int) ClientOption {
+	return func(cfg *clientConfig) {
+		cfg.maxKeyBytes = n
+	}
 }
 
 // NewClient returns an importer.Source that reads the parts of a sender
@@ -79,11 +92,14 @@ func NewClient(baseURL, token string, opts ...ClientOption) (importer.Source, er
 	if (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
 		return nil, fmt.Errorf("the import base URL %q is not an http or https URL with a host", baseURL)
 	}
-	cfg := clientConfig{httpClient: http.DefaultClient}
+	cfg := clientConfig{httpClient: http.DefaultClient, maxKeyBytes: DefaultMaxKeyBytes}
 	for _, opt := range opts {
 		opt(&cfg)
 	}
-	return &client{baseURL: u, httpClient: cfg.httpClient, token: token}, nil
+	if cfg.maxKeyBytes < 1 {
+		return nil, fmt.Errorf("the import client's key limit must be positive, not %d", cfg.maxKeyBytes)
+	}
+	return &client{baseURL: u, httpClient: cfg.httpClient, token: token, maxKeyBytes: cfg.maxKeyBytes}, nil
 }
 
 // OpenStream implements importer.Source. It records the measures of the
@@ -106,7 +122,7 @@ func (c *client) OpenStream(
 		recordResult(ctx, metrics.ImportClientRequestsEnded, result)
 		return nil, nil, err
 	}
-	return part.end, readPart(ctx, part), nil
+	return part.end, readPart(ctx, part, c.maxKeyBytes), nil
 }
 
 // partResponse is a part's response that the client has accepted
@@ -161,6 +177,10 @@ func (c *client) openPart(ctx context.Context, kind importer.Kind, start, end []
 			resp.Body.Close()
 			return partResponse{}, resultFailed, importer.PermanentError(fmt.Errorf("the sender sent an end that does not decode: %w", err))
 		}
+		if len(part.end) > c.maxKeyBytes+1 {
+			resp.Body.Close()
+			return partResponse{}, resultFailed, importer.PermanentError(fmt.Errorf("the sender sent an end of %d bytes, over the limit of %d", len(part.end), c.maxKeyBytes+1))
+		}
 	}
 	return part, "", nil
 }
@@ -168,7 +188,7 @@ func (c *client) openPart(ctx context.Context, kind importer.Kind, start, end []
 // readPart returns the stream of part's body. Its Close closes the body
 // and records the bytes and entries received and the request's result,
 // with the tags of ctx.
-func readPart(ctx context.Context, part partResponse) importer.Stream {
+func readPart(ctx context.Context, part partResponse, maxKeyBytes int) importer.Stream {
 	wire := &countingReader{r: part.body}
 	plain := &countingReader{}
 	var count int64
@@ -189,7 +209,7 @@ func readPart(ctx context.Context, part partResponse) importer.Stream {
 			body = d
 		}
 		plain.r = body
-		for e, err := range readBody(plain) {
+		for e, err := range readBody(plain, maxKeyBytes) {
 			var partial *importer.PartialError
 			switch {
 			case err == nil:

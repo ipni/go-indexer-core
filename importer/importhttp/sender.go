@@ -48,7 +48,8 @@ const maxRequestBytes = 64 << 10
 const writeBytes = 1 << 20
 
 type senderConfig struct {
-	partBytes uint64
+	partBytes   uint64
+	maxKeyBytes int
 }
 
 // SenderOption sets an option of NewSender
@@ -63,13 +64,24 @@ func WithPartBytes(n uint64) SenderOption {
 	}
 }
 
+// WithSenderMaxKeyBytes sets the limit on the bytes of a key that the
+// sender sends, DefaultMaxKeyBytes by default. The sender drops an entry
+// with a longer key and logs it. The reader's limit must be at least as
+// high (see WithClientMaxKeyBytes).
+func WithSenderMaxKeyBytes(n int) SenderOption {
+	return func(c *senderConfig) {
+		c.maxKeyBytes = n
+	}
+}
+
 // NewSender returns an http.Handler that serves the parts of sources, the
 // Source of each kind it serves, at POST PartPath + kind, to requests that
 // carry token as "Authorization: Bearer <token>". The token must not be
 // empty. The request body
 // is a JSON object with the part's start and end cursors, base64, each
 // optional; without an end the part is open. The sender opens a part with
-// the size hint of WithPartBytes.
+// the size hint of WithPartBytes. It drops an entry whose key is over the
+// limit of WithSenderMaxKeyBytes, and logs it.
 //
 // It answers a request to PartPath + kind with:
 //   - 401 for a request without the token, before anything else;
@@ -95,9 +107,12 @@ func NewSender(sources map[importer.Kind]importer.Source, token string, opts ...
 	if token == "" {
 		return nil, errors.New("the import sender needs a token")
 	}
-	var cfg senderConfig
+	cfg := senderConfig{maxKeyBytes: DefaultMaxKeyBytes}
 	for _, opt := range opts {
 		opt(&cfg)
+	}
+	if cfg.maxKeyBytes < 1 {
+		return nil, fmt.Errorf("the import sender's key limit must be positive, not %d", cfg.maxKeyBytes)
 	}
 
 	want := []byte("Bearer " + token)
@@ -175,7 +190,10 @@ func servePart(ctx context.Context, w http.ResponseWriter, r *http.Request, cfg 
 	}
 	var status byte
 	if err == nil {
-		status, err = writeResponseBody(ctx, w, stream.All(), compress)
+		drop := func(key []byte) {
+			log.Warnw("Dropping an entry whose key is over the limit", "kind", kind, "keyStart", fmt.Sprintf("%x", key[:min(len(key), 64)]), "keyBytes", len(key), "limit", cfg.maxKeyBytes)
+		}
+		status, err = writeResponseBody(ctx, w, stream.All(), compress, cfg.maxKeyBytes, drop)
 	}
 	switch {
 	case err != nil:
@@ -193,7 +211,7 @@ func servePart(ctx context.Context, w http.ResponseWriter, r *http.Request, cfg 
 // encoder sends its blocks as they fill, so a compressed body streams as a
 // plain one does. When the body ends it records the bytes and entries
 // sent, with the tags of ctx.
-func writeResponseBody(ctx context.Context, w io.Writer, entries iter.Seq2[importer.Entry, error], compress bool) (status byte, err error) {
+func writeResponseBody(ctx context.Context, w io.Writer, entries iter.Seq2[importer.Entry, error], compress bool, maxKeyBytes int, drop func(key []byte)) (status byte, err error) {
 	wire := &countingWriter{w: w}
 	w = wire
 	var enc *zstd.Encoder
@@ -206,7 +224,7 @@ func writeResponseBody(ctx context.Context, w io.Writer, entries iter.Seq2[impor
 	}
 	plain := &countingWriter{w: w}
 	bw := bufio.NewWriterSize(plain, writeBytes)
-	status, count, err := writeBody(bw, entries)
+	status, count, err := writeBody(bw, entries, maxKeyBytes, drop)
 	defer func() {
 		stats.Record(ctx, metrics.ImportSentBytes.M(plain.n), metrics.ImportSentWireBytes.M(wire.n), metrics.ImportSentEntries.M(int64(count)))
 	}()
