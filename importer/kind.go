@@ -49,7 +49,10 @@ const (
 	KindProviders Kind = "ds/pinfo"
 )
 
-// AllKinds lists every standard kind, once each
+// AllKinds lists every standard kind, once each. The order is not the one
+// an import copies them in, which the importer picks: a store may need one
+// kind copied in full before another, such as the records and the context
+// map before the Pebble store's ValidateRecords.
 var AllKinds = []Kind{
 	KindRecords,
 	KindContextMap,
