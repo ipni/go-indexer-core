@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/ipni/go-indexer-core/importer"
@@ -245,4 +246,56 @@ func TestSenderNoWriteTimeout(t *testing.T) {
 	got, err := testReadAll(readBody(resp.Body, DefaultMaxKeyBytes))
 	require.NoError(t, err)
 	require.Equal(t, entries, got)
+}
+
+// TestSenderFlushesSlowParts checks that the sender sends what it holds
+// once it has held it for flushInterval, so that a source that yields
+// entries slowly still sends data
+func TestSenderFlushesSlowParts(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		entries := testEntries(4)
+		slow := func(yield func(importer.Entry, error) bool) {
+			for _, e := range entries {
+				time.Sleep(flushInterval * 3 / 4)
+				if !yield(e, nil) {
+					return
+				}
+			}
+		}
+		start := time.Now()
+		w := testTimedWriter{start: start}
+		var flushes []time.Duration
+		status, err := writeResponseBody(t.Context(), &w, func() error {
+			flushes = append(flushes, time.Since(start))
+			return nil
+		}, slow, true, DefaultMaxKeyBytes, nil)
+		require.NoError(t, err)
+		require.Equal(t, statusComplete, status)
+		// Entries come every 3/4 of the interval: the body is flushed
+		// before the second and the fourth, and its data written then
+		end := time.Since(start)
+		require.Len(t, flushes, 2)
+		require.NotEmpty(t, w.writes)
+		require.Less(t, w.writes[0], end, "nothing was written before the body ended")
+
+		d, err := newDecoder(bytes.NewReader(w.Bytes()))
+		require.NoError(t, err)
+		defer d.Close()
+		got, err := testReadAll(readBody(d, DefaultMaxKeyBytes))
+		require.NoError(t, err)
+		require.Equal(t, entries, got)
+	})
+}
+
+// testTimedWriter records the data written to it and when each write
+// came, from start
+type testTimedWriter struct {
+	bytes.Buffer
+	start  time.Time
+	writes []time.Duration
+}
+
+func (w *testTimedWriter) Write(p []byte) (int, error) {
+	w.writes = append(w.writes, time.Since(w.start))
+	return w.Buffer.Write(p)
 }

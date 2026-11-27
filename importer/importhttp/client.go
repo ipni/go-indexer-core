@@ -10,6 +10,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"time"
 
 	"github.com/ipni/go-indexer-core/importer"
 	"github.com/ipni/go-indexer-core/metrics"
@@ -22,9 +23,13 @@ import (
 // client reads into its error
 const maxErrorBytes = 4 << 10
 
+// DefaultIdleTimeout is the default of WithClientIdleTimeout
+const DefaultIdleTimeout = 5 * time.Minute
+
 type clientConfig struct {
 	httpClient  *http.Client
 	maxKeyBytes int
+	idleTimeout time.Duration
 }
 
 // ClientOption sets an option of NewClient
@@ -47,6 +52,7 @@ type client struct {
 	httpClient  *http.Client
 	token       string
 	maxKeyBytes int
+	idleTimeout time.Duration
 }
 
 // WithClientMaxKeyBytes sets the limit on the bytes of a key that the
@@ -57,6 +63,19 @@ type client struct {
 func WithClientMaxKeyBytes(n int) ClientOption {
 	return func(cfg *clientConfig) {
 		cfg.maxKeyBytes = n
+	}
+}
+
+// WithClientIdleTimeout sets how long a read of a part's body may wait for
+// data before the client gives up on the part, DefaultIdleTimeout by
+// default. The part then ends with a transient error, and is retried. Only
+// the time that a read waits counts, not the time the caller takes between
+// entries. A sender sends what it holds at least every 30 seconds while its
+// source yields entries, so the timeout must be longer than the longest
+// time that a source reads without yielding one.
+func WithClientIdleTimeout(d time.Duration) ClientOption {
+	return func(cfg *clientConfig) {
+		cfg.idleTimeout = d
 	}
 }
 
@@ -92,14 +111,17 @@ func NewClient(baseURL, token string, opts ...ClientOption) (importer.Source, er
 	if (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
 		return nil, fmt.Errorf("the import base URL %q is not an http or https URL with a host", baseURL)
 	}
-	cfg := clientConfig{httpClient: http.DefaultClient, maxKeyBytes: DefaultMaxKeyBytes}
+	cfg := clientConfig{httpClient: http.DefaultClient, maxKeyBytes: DefaultMaxKeyBytes, idleTimeout: DefaultIdleTimeout}
 	for _, opt := range opts {
 		opt(&cfg)
 	}
 	if cfg.maxKeyBytes < 1 {
 		return nil, fmt.Errorf("the import client's key limit must be positive, not %d", cfg.maxKeyBytes)
 	}
-	return &client{baseURL: u, httpClient: cfg.httpClient, token: token, maxKeyBytes: cfg.maxKeyBytes}, nil
+	if cfg.idleTimeout <= 0 {
+		return nil, fmt.Errorf("the import client's idle timeout must be positive, not %s", cfg.idleTimeout)
+	}
+	return &client{baseURL: u, httpClient: cfg.httpClient, token: token, maxKeyBytes: cfg.maxKeyBytes, idleTimeout: cfg.idleTimeout}, nil
 }
 
 // OpenStream implements importer.Source. It records the measures of the
@@ -117,12 +139,16 @@ func (c *client) OpenStream(
 ) {
 	ctx, _ = tag.New(ctx, tag.Upsert(metrics.ImportKind, string(kind)))
 	stats.Record(ctx, metrics.ImportClientRequestsStarted.M(1))
-	part, result, err := c.openPart(ctx, kind, start, end)
+	// The request has a context of its own, which the idle timeout cancels
+	reqCtx, cancel := context.WithCancelCause(ctx)
+	part, result, err := c.openPart(reqCtx, kind, start, end)
 	if err != nil {
+		cancel(nil)
 		recordResult(ctx, metrics.ImportClientRequestsEnded, result)
 		return nil, nil, err
 	}
-	return part.end, readPart(ctx, part, c.maxKeyBytes), nil
+	part.ctx, part.cancel = reqCtx, cancel
+	return part.end, readPart(ctx, part, c.maxKeyBytes, c.idleTimeout), nil
 }
 
 // partResponse is a part's response that the client has accepted
@@ -131,6 +157,9 @@ type partResponse struct {
 	end        []byte
 	body       io.ReadCloser
 	compressed bool
+	// ctx is the request's context, and cancel cancels it
+	ctx    context.Context
+	cancel context.CancelCauseFunc
 }
 
 // openPart requests a part and checks the response's headers. On an error
@@ -185,11 +214,16 @@ func (c *client) openPart(ctx context.Context, kind importer.Kind, start, end []
 	return part, "", nil
 }
 
-// readPart returns the stream of part's body. Its Close closes the body
-// and records the bytes and entries received and the request's result,
-// with the tags of ctx.
-func readPart(ctx context.Context, part partResponse, maxKeyBytes int) importer.Stream {
-	wire := &countingReader{r: part.body}
+// readPart returns the stream of part's body. A read of the body that waits
+// for data for idleTimeout cancels the request, which ends its entries with
+// a transient error.
+// Its Close closes the body and records the bytes and entries received and
+// the request's result, with the tags of ctx.
+func readPart(ctx context.Context, part partResponse, maxKeyBytes int, idleTimeout time.Duration) importer.Stream {
+	errIdle := fmt.Errorf("the sender sent no data for %s", idleTimeout)
+	idle := time.AfterFunc(idleTimeout, func() { part.cancel(errIdle) })
+	idle.Stop()
+	wire := &countingReader{r: idleReader{r: part.body, idle: idle, timeout: idleTimeout}}
 	plain := &countingReader{}
 	var count int64
 	// result is the request's result. A part whose entries are never
@@ -220,6 +254,9 @@ func readPart(ctx context.Context, part partResponse, maxKeyBytes int) importer.
 				// gives a decoder, and does for every retry
 				err = importer.PermanentError(fmt.Errorf("the sender compressed the part with a window over the client's limit of %d bytes: %w", zstdMaxWindowBytes, err))
 				result = resultFailed
+			case ctx.Err() == nil && context.Cause(part.ctx) == errIdle:
+				err = errIdle
+				result = resultFailed
 			default:
 				result = failedOrAborted(ctx)
 			}
@@ -232,11 +269,26 @@ func readPart(ctx context.Context, part partResponse, maxKeyBytes int) importer.
 		}
 	}
 	return importer.NewStream(entries, func() error {
+		idle.Stop()
 		err := part.body.Close()
+		part.cancel(nil)
 		stats.Record(ctx, metrics.ImportReceivedBytes.M(plain.n), metrics.ImportReceivedWireBytes.M(wire.n), metrics.ImportReceivedEntries.M(count))
 		recordResult(ctx, metrics.ImportClientRequestsEnded, result)
 		return err
 	})
+}
+
+// idleReader reads r, and runs the idle timer while a read waits
+type idleReader struct {
+	r       io.Reader
+	idle    *time.Timer
+	timeout time.Duration
+}
+
+func (r idleReader) Read(p []byte) (int, error) {
+	r.idle.Reset(r.timeout)
+	defer r.idle.Stop()
+	return r.r.Read(p)
 }
 
 // failedOrAborted returns the result of a request that failed: aborted when

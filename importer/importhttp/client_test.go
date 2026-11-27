@@ -13,6 +13,7 @@ import (
 	"slices"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/ipni/go-indexer-core/importer"
 	"github.com/ipni/go-indexer-core/importer/importertest"
@@ -134,6 +135,53 @@ func TestClientKeyLimit(t *testing.T) {
 		_, err = NewClient("http://localhost:1", testToken, WithClientMaxKeyBytes(0))
 		require.ErrorContains(t, err, "must be positive")
 	})
+}
+
+// TestClientIdleTimeout checks that a part whose sender stops sending ends
+// with a transient error after the idle timeout, and that the time the
+// caller takes between entries does not count
+func TestClientIdleTimeout(t *testing.T) {
+	const idle = 100 * time.Millisecond
+
+	t.Run("stalled sender", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusOK)
+			_ = http.NewResponseController(w).Flush()
+			<-r.Context().Done()
+		}))
+		defer srv.Close()
+		c, err := NewClient(srv.URL, testToken, WithHTTPClient(srv.Client()), WithClientIdleTimeout(idle))
+		require.NoError(t, err)
+		_, stream, err := c.OpenStream(t.Context(), importer.KindSync, nil, nil, 0)
+		require.NoError(t, err)
+		start := time.Now()
+		_, err = testReadStream(t, stream)
+		require.ErrorContains(t, err, "the sender sent no data for 100ms")
+		require.False(t, importer.IsPermanent(err))
+		require.GreaterOrEqual(t, time.Since(start), idle)
+	})
+
+	t.Run("slow caller", func(t *testing.T) {
+		// Each value is larger than the client's read buffer, so the
+		// client reads between entries, after the caller's pause
+		entries := testRandomEntries(4, 64<<10)
+		c := testClient(t, map[importer.Kind]importer.Source{importer.KindSync: &testSource{entries: entries}})
+		c, err := NewClient(c.(*client).baseURL.String(), testToken, WithHTTPClient(c.(*client).httpClient), WithClientIdleTimeout(idle))
+		require.NoError(t, err)
+		_, stream, err := c.OpenStream(t.Context(), importer.KindSync, nil, nil, 0)
+		require.NoError(t, err)
+		defer stream.Close()
+		var n int
+		for _, err := range stream.All() {
+			require.NoError(t, err)
+			n++
+			time.Sleep(2 * idle)
+		}
+		require.Equal(t, len(entries), n)
+	})
+
+	_, err := NewClient("http://localhost:1", testToken, WithClientIdleTimeout(0))
+	require.ErrorContains(t, err, "idle timeout must be positive")
 }
 
 func TestClientErrors(t *testing.T) {

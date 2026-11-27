@@ -42,6 +42,12 @@ type partRequest struct {
 // maxRequestBytes is the most bytes of a part request's body: two cursors
 const maxRequestBytes = 64 << 10
 
+// flushInterval is the longest time that the sender keeps entries in its
+// buffers: a source that yields entries slowly still sends data within it,
+// so that the reader's idle timeout (see WithClientIdleTimeout) does not
+// cut the part
+const flushInterval = 30 * time.Second
+
 // writeBytes is about how many bytes of a body the sender buffers before it
 // writes them to the response. The response's own buffer is a few KiB, so
 // data reaches the reader in writes of this size without flushes.
@@ -193,7 +199,13 @@ func servePart(ctx context.Context, w http.ResponseWriter, r *http.Request, cfg 
 		drop := func(key []byte) {
 			log.Warnw("Dropping an entry whose key is over the limit", "kind", kind, "keyStart", fmt.Sprintf("%x", key[:min(len(key), 64)]), "keyBytes", len(key), "limit", cfg.maxKeyBytes)
 		}
-		status, err = writeResponseBody(ctx, w, stream.All(), compress, cfg.maxKeyBytes, drop)
+		flush := func() error {
+			if err := rc.Flush(); err != nil && !errors.Is(err, http.ErrNotSupported) {
+				return err
+			}
+			return nil
+		}
+		status, err = writeResponseBody(ctx, w, flush, stream.All(), compress, cfg.maxKeyBytes, drop)
 	}
 	switch {
 	case err != nil:
@@ -209,9 +221,11 @@ func servePart(ctx context.Context, w http.ResponseWriter, r *http.Request, cfg 
 // writeResponseBody writes the body of a part with entries to w, compressed
 // with zstd when compress is set, and returns its trailer's status. The
 // encoder sends its blocks as they fill, so a compressed body streams as a
-// plain one does. When the body ends it records the bytes and entries
-// sent, with the tags of ctx.
-func writeResponseBody(ctx context.Context, w io.Writer, entries iter.Seq2[importer.Entry, error], compress bool, maxKeyBytes int, drop func(key []byte)) (status byte, err error) {
+// plain one does. Before an entry, when what it holds has waited for
+// flushInterval, it flushes its buffers and then calls flush, which sends
+// what w holds. When the body ends it records the bytes and entries sent,
+// with the tags of ctx.
+func writeResponseBody(ctx context.Context, w io.Writer, flush func() error, entries iter.Seq2[importer.Entry, error], compress bool, maxKeyBytes int, drop func(key []byte)) (status byte, err error) {
 	wire := &countingWriter{w: w}
 	w = wire
 	var enc *zstd.Encoder
@@ -224,7 +238,37 @@ func writeResponseBody(ctx context.Context, w io.Writer, entries iter.Seq2[impor
 	}
 	plain := &countingWriter{w: w}
 	bw := bufio.NewWriterSize(plain, writeBytes)
-	status, count, err := writeBody(bw, entries, maxKeyBytes, drop)
+
+	// flushed is when the body was last flushed, and sent how many plain
+	// bytes it had then
+	flushed, sent := time.Now(), int64(0)
+	flushAll := func() error {
+		if err := bw.Flush(); err != nil {
+			return err
+		}
+		if enc != nil {
+			if err := enc.Flush(); err != nil {
+				return err
+			}
+		}
+		flushed, sent = time.Now(), plain.n
+		return flush()
+	}
+	paced := func(yield func(importer.Entry, error) bool) {
+		for e, err := range entries {
+			if plain.n+int64(bw.Buffered()) > sent && time.Since(flushed) >= flushInterval {
+				if err := flushAll(); err != nil {
+					// The reader is gone: the body ends with the error
+					yield(importer.Entry{}, err)
+					return
+				}
+			}
+			if !yield(e, err) {
+				return
+			}
+		}
+	}
+	status, count, err := writeBody(bw, paced, maxKeyBytes, drop)
 	defer func() {
 		stats.Record(ctx, metrics.ImportSentBytes.M(plain.n), metrics.ImportSentWireBytes.M(wire.n), metrics.ImportSentEntries.M(int64(count)))
 	}()
