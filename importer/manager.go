@@ -167,6 +167,8 @@ type KindManager struct {
 
 	// The counters of Stats
 	partsInFlight, partsWritten, entries, bytes, retries atomic.Int64
+	// lastRetryError is the message of Stats.LastRetryError
+	lastRetryError atomic.Pointer[string]
 }
 
 // KindStats is a snapshot of a KindManager's work since its Run started
@@ -187,6 +189,9 @@ type KindStats struct {
 	Bytes   int64 `json:"bytes"`
 	// Retries is the number of times a part failed and was tried again
 	Retries int64 `json:"retries"`
+	// LastRetryError is the error of the last part that failed and was
+	// tried again, empty before any did
+	LastRetryError string `json:"lastRetryError,omitempty"`
 }
 
 // Stats returns a snapshot of the manager's work
@@ -199,6 +204,10 @@ func (m *KindManager) Stats() KindStats {
 		}
 	}
 	m.mu.Unlock()
+	var lastRetryError string
+	if msg := m.lastRetryError.Load(); msg != nil {
+		lastRetryError = *msg
+	}
 	return KindStats{
 		Kind:           m.kind,
 		Workers:        workers,
@@ -208,6 +217,7 @@ func (m *KindManager) Stats() KindStats {
 		Entries:        m.entries.Load(),
 		Bytes:          m.bytes.Load(),
 		Retries:        m.retries.Load(),
+		LastRetryError: lastRetryError,
 	}
 }
 
@@ -493,6 +503,8 @@ func (m *KindManager) copyPart(ctx context.Context, p *managedPart) error {
 
 		// Transient error, back off and retry
 		m.retries.Add(1)
+		msg := fmt.Sprintf("%s part from %x: %v", m.kind, start, err)
+		m.lastRetryError.Store(&msg)
 		if failingSince.IsZero() {
 			failingSince = time.Now()
 		} else if time.Since(failingSince) >= m.cfg.retryWindow {

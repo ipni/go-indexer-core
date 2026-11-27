@@ -829,6 +829,7 @@ func TestKindManagerStats(t *testing.T) {
 		require.Equal(t, size, st.Bytes)
 		require.Equal(t, src.openParts.Load(), st.PartsWritten)
 		require.Zero(t, st.Retries)
+		require.Empty(t, st.LastRetryError)
 	})
 }
 
@@ -855,9 +856,9 @@ func (s *testFlakySource) OpenStream(context.Context, importer.Kind, []byte, []b
 	}, nil), nil
 }
 
-// TestKindManagerStatsRetries checks that retries are counted, and that the
-// entries count every entry stored, those written again too, and not the
-// error that cut a part off
+// TestKindManagerStatsRetries checks that retries are counted with the last
+// error, and that the entries count every entry stored, those written again
+// too, and not the error that cut a part off
 func TestKindManagerStatsRetries(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		dst := newTestTarget()
@@ -865,6 +866,7 @@ func TestKindManagerStatsRetries(t *testing.T) {
 		require.NoError(t, m.Run(t.Context()))
 		st := m.Stats()
 		require.EqualValues(t, 1, st.Retries)
+		require.Equal(t, fmt.Sprintf("%s part from : cut off", testKind), st.LastRetryError)
 		require.EqualValues(t, 30, dst.stored.Load())
 		require.EqualValues(t, 30, st.Entries)
 		require.EqualValues(t, 1, st.PartsWritten)
