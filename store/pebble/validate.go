@@ -26,7 +26,10 @@ import (
 // It is meant for a store with no other writers, such as one that an
 // import is writing: an import copies records and context map entries at
 // different times, so a context that changed on the source in between can
-// leave records that no context leads to.
+// leave records that no context leads to. Call it only once every record
+// and every context map entry is copied: a record whose context map entry
+// is not copied yet looks like one that no context leads to, and is
+// deleted.
 func (s *store) ValidateRecords(ctx context.Context, from []byte, limit int) (next []byte, done bool, deleted int, err error) {
 	if limit < 1 {
 		return nil, false, 0, fmt.Errorf("the limit of records to check must be positive, not %d", limit)
