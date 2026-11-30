@@ -10,6 +10,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"regexp"
 	"time"
 
 	"github.com/ipni/go-indexer-core/importer"
@@ -79,10 +80,24 @@ func WithClientIdleTimeout(d time.Duration) ClientOption {
 	}
 }
 
+// validToken matches an import token: one or more printable ASCII
+// characters other than space, so that it fits an Authorization header as
+// it is
+var validToken = regexp.MustCompile(`^[!-~]+$`)
+
+// CheckToken returns an error when token cannot be an import token (see
+// validToken). The error does not hold the token.
+func CheckToken(token string) error {
+	if !validToken.MatchString(token) {
+		return errors.New("the import token is empty or not printable ASCII without spaces")
+	}
+	return nil
+}
+
 // NewClient returns an importer.Source that reads the parts of a sender
 // (see NewSender) at baseURL: each part of kind is a request to baseURL +
 // PartPath + kind, carrying token as "Authorization: Bearer <token>". The
-// token must not be empty. One base URL serves every kind; a proxy in front
+// token must pass CheckToken. One base URL serves every kind; a proxy in front
 // may route each kind's path to a different sender.
 //
 // The sender picks the size of open parts, so OpenStream ignores its size
@@ -101,8 +116,8 @@ func WithClientIdleTimeout(d time.Duration) ClientOption {
 //
 // baseURL is an http or https URL with a host.
 func NewClient(baseURL, token string, opts ...ClientOption) (importer.Source, error) {
-	if token == "" {
-		return nil, errors.New("the import client needs a token")
+	if err := CheckToken(token); err != nil {
+		return nil, err
 	}
 	u, err := url.Parse(baseURL)
 	if err != nil {

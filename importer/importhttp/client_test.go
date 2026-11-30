@@ -354,11 +354,18 @@ func TestToken(t *testing.T) {
 		require.Equal(t, http.StatusUnauthorized, resp.StatusCode)
 	})
 
-	t.Run("empty token is refused", func(t *testing.T) {
-		_, err := NewSender(nil, "")
-		require.Error(t, err)
-		_, err = NewClient(srv.URL, "")
-		require.Error(t, err)
+	t.Run("invalid token is refused", func(t *testing.T) {
+		for _, token := range []string{"", "old\nnew", "two words", "tab\there", "nul\x00", "caf\u00e9", "del\x7f"} {
+			require.Error(t, CheckToken(token), "%q", token)
+			_, err := NewSender(nil, token)
+			require.Error(t, err, "%q", token)
+			_, err = NewClient(srv.URL, token)
+			require.Error(t, err, "%q", token)
+		}
+		require.NotContains(t, CheckToken("secret\nother").Error(), "secret")
+		for _, token := range []string{testToken, "!", "~", "dGVzdA==", "a-b_c.d~e+f/g"} {
+			require.NoError(t, CheckToken(token), "%q", token)
+		}
 	})
 
 	c, err := NewClient(srv.URL, testToken)

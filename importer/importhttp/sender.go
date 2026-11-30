@@ -82,10 +82,9 @@ func WithSenderMaxKeyBytes(n int) SenderOption {
 
 // NewSender returns an http.Handler that serves the parts of sources, the
 // Source of each kind it serves, at POST PartPath + kind, to requests that
-// carry token as "Authorization: Bearer <token>". The token must not be
-// empty. The request body
-// is a JSON object with the part's start and end cursors, base64, each
-// optional; without an end the part is open. The sender opens a part with
+// carry token as "Authorization: Bearer <token>". The token must pass
+// CheckToken. The request body is a JSON object with the part's start and
+// end cursors, base64, each optional; without an end the part is open. The sender opens a part with
 // the size hint of WithPartBytes. It drops an entry whose key is over the
 // limit of WithSenderMaxKeyBytes, and logs it.
 //
@@ -110,8 +109,8 @@ func WithSenderMaxKeyBytes(n int) SenderOption {
 //
 // It records the measures of metrics.ImportViews.
 func NewSender(sources map[importer.Kind]importer.Source, token string, opts ...SenderOption) (http.Handler, error) {
-	if token == "" {
-		return nil, errors.New("the import sender needs a token")
+	if err := CheckToken(token); err != nil {
+		return nil, err
 	}
 	cfg := senderConfig{maxKeyBytes: DefaultMaxKeyBytes}
 	for _, opt := range opts {
