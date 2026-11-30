@@ -108,7 +108,10 @@ const (
 // the start of the next part, so the next worker can start while it
 // streams. A part that runs to the end of the data has no end, so nothing
 // is enqueued after it. Parts are taken in order, never overlap and leave
-// no gap, and the manager never compares cursors.
+// no gap. The manager orders parts by when they are enqueued, not by their
+// cursors; it compares cursors, as bytes, only to check what the source
+// returns: an open part's end must be after its start, and a partial stop's
+// Resume after the part's start and before its end.
 //
 // Every start is registered when it is enqueued, and stays registered
 // until its part is written; a partial stop moves it to the cursor the
