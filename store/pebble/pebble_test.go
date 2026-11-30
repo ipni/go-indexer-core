@@ -37,6 +37,21 @@ func TestClose(t *testing.T) {
 	}
 }
 
+// TestCloseWaitsForMetrics checks that Close returns only once the
+// goroutine that reports pebble's metrics has returned, so that it never
+// reads a DB that Close is closing
+func TestCloseWaitsForMetrics(t *testing.T) {
+	for range 20 {
+		s := initPebble(t).(*store)
+		require.NoError(t, s.Close())
+		select {
+		case <-s.metricsDone:
+		default:
+			require.FailNow(t, "Close returned while the metrics goroutine ran")
+		}
+	}
+}
+
 func TestSize(t *testing.T) {
 	s, err := New(t.TempDir(), nil)
 	require.NoError(t, err)
