@@ -213,6 +213,25 @@ func TestClientIdleTimeout(t *testing.T) {
 		require.GreaterOrEqual(t, time.Since(start), idle)
 	})
 
+	t.Run("sender that sends no response", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			// Once the body is read, the server sees the client go away
+			_, _ = io.Copy(io.Discard, r.Body)
+			<-r.Context().Done()
+		}))
+		defer srv.Close()
+		// The default HTTP client waits for the headers for the idle timeout
+		c, err := NewClient(srv.URL, testToken, WithClientIdleTimeout(idle))
+		require.NoError(t, err)
+		ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+		defer cancel()
+		start := time.Now()
+		_, _, err = c.OpenStream(ctx, importer.KindSync, nil, nil, 0)
+		require.ErrorContains(t, err, "timeout awaiting response headers")
+		require.False(t, importer.IsPermanent(err))
+		require.Less(t, time.Since(start), 5*time.Second)
+	})
+
 	t.Run("slow caller", func(t *testing.T) {
 		// Each value is larger than the client's read buffer, so the
 		// client reads between entries, after the caller's pause

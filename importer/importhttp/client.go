@@ -36,9 +36,12 @@ type clientConfig struct {
 // ClientOption sets an option of NewClient
 type ClientOption func(*clientConfig)
 
-// WithHTTPClient sets the HTTP client that requests parts,
-// http.DefaultClient by default. A part's response streams for as long as
-// the part takes, so the client must have no Timeout.
+// WithHTTPClient sets the HTTP client that requests parts. A part's
+// response streams for as long as the part takes, so the client must have
+// no Timeout. Its transport should set ResponseHeaderTimeout, so that a
+// sender that does not answer fails the request. By default the client uses
+// http.DefaultTransport with ResponseHeaderTimeout set to the idle timeout
+// (see WithClientIdleTimeout).
 func WithHTTPClient(c *http.Client) ClientOption {
 	return func(cfg *clientConfig) {
 		if c != nil {
@@ -71,9 +74,11 @@ func WithClientMaxKeyBytes(n int) ClientOption {
 // data before the client gives up on the part, DefaultIdleTimeout by
 // default. The part then ends with a transient error, and is retried. Only
 // the time that a read waits counts, not the time the caller takes between
-// entries. A sender sends what it holds at least every 30 seconds while its
-// source yields entries, so the timeout must be longer than the longest
-// time that a source reads without yielding one.
+// entries. The default HTTP client also waits this long for a part's
+// response headers (see WithHTTPClient). A sender sends what it holds at
+// least every 30 seconds while its source yields entries, so the timeout
+// must be longer than the longest time that a source reads without
+// yielding one.
 func WithClientIdleTimeout(d time.Duration) ClientOption {
 	return func(cfg *clientConfig) {
 		cfg.idleTimeout = d
@@ -126,7 +131,7 @@ func NewClient(baseURL, token string, opts ...ClientOption) (importer.Source, er
 	if (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
 		return nil, fmt.Errorf("the import base URL %q is not an http or https URL with a host", baseURL)
 	}
-	cfg := clientConfig{httpClient: http.DefaultClient, maxKeyBytes: DefaultMaxKeyBytes, idleTimeout: DefaultIdleTimeout}
+	cfg := clientConfig{maxKeyBytes: DefaultMaxKeyBytes, idleTimeout: DefaultIdleTimeout}
 	for _, opt := range opts {
 		opt(&cfg)
 	}
@@ -135,6 +140,11 @@ func NewClient(baseURL, token string, opts ...ClientOption) (importer.Source, er
 	}
 	if cfg.idleTimeout <= 0 {
 		return nil, fmt.Errorf("the import client's idle timeout must be positive, not %s", cfg.idleTimeout)
+	}
+	if cfg.httpClient == nil {
+		transport := http.DefaultTransport.(*http.Transport).Clone()
+		transport.ResponseHeaderTimeout = cfg.idleTimeout
+		cfg.httpClient = &http.Client{Transport: transport}
 	}
 	return &client{baseURL: u, httpClient: cfg.httpClient, token: token, maxKeyBytes: cfg.maxKeyBytes, idleTimeout: cfg.idleTimeout}, nil
 }
