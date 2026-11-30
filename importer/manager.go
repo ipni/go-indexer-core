@@ -498,17 +498,17 @@ func (m *KindManager) copyPart(ctx context.Context, p *managedPart) error {
 			return context.Cause(ctx)
 
 		case IsPermanent(err):
-			return fmt.Errorf("%s part from %x: %w", m.kind, start, err)
+			return fmt.Errorf("%s part from %s: %w", m.kind, ShortHex(start), err)
 		}
 
 		// Transient error, back off and retry
 		m.retries.Add(1)
-		msg := fmt.Sprintf("%s part from %x: %v", m.kind, start, err)
+		msg := fmt.Sprintf("%s part from %s: %v", m.kind, ShortHex(start), err)
 		m.lastRetryError.Store(&msg)
 		if failingSince.IsZero() {
 			failingSince = time.Now()
 		} else if time.Since(failingSince) >= m.cfg.retryWindow {
-			return fmt.Errorf("%s part from %x kept failing for %s: %w", m.kind, start, m.cfg.retryWindow, err)
+			return fmt.Errorf("%s part from %s kept failing for %s: %w", m.kind, ShortHex(start), m.cfg.retryWindow, err)
 		}
 
 		wait := time.Duration(float64(backoff) * (1 - backoffJitter + 2*backoffJitter*rand.Float64()))
@@ -539,13 +539,13 @@ func (m *KindManager) copyOnce(ctx context.Context, p *managedPart, start, end [
 	switch {
 	case end != nil:
 		if !bytes.Equal(partEnd, end) {
-			return end, PermanentError(fmt.Errorf("the source ended a part at %x, not at its end %x", partEnd, end))
+			return end, PermanentError(fmt.Errorf("the source ended a part at %s, not at its end %s", ShortHex(partEnd), ShortHex(end)))
 		}
 
 	case partEnd != nil:
 		// An empty end is at or before every start too
 		if bytes.Compare(partEnd, start) <= 0 {
-			return end, PermanentError(fmt.Errorf("the source ended an open part from %x at %x", start, partEnd))
+			return end, PermanentError(fmt.Errorf("the source ended an open part from %s at %s", ShortHex(start), ShortHex(partEnd)))
 		}
 		end = partEnd
 
@@ -581,10 +581,10 @@ func (m *KindManager) copyOnce(ctx context.Context, p *managedPart, start, end [
 		// rewind the part; one that resumes at or after the end would
 		// leave the part
 		if n == 0 || bytes.Compare(partial.Resume, start) <= 0 {
-			return end, PermanentError(fmt.Errorf("the source stopped a part from %x with no progress, resuming from %x", start, partial.Resume))
+			return end, PermanentError(fmt.Errorf("the source stopped a part from %s with no progress, resuming from %s", ShortHex(start), ShortHex(partial.Resume)))
 		}
 		if end != nil && bytes.Compare(partial.Resume, end) >= 0 {
-			return end, PermanentError(fmt.Errorf("the source stopped a part from %x to %x, resuming from %x, not before its end", start, end, partial.Resume))
+			return end, PermanentError(fmt.Errorf("the source stopped a part from %s to %s, resuming from %s, not before its end", ShortHex(start), ShortHex(end), ShortHex(partial.Resume)))
 		}
 		p.start = partial.Resume
 		return end, partial
