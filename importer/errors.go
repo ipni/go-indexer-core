@@ -1,6 +1,7 @@
 package importer
 
 import (
+	"encoding/hex"
 	"errors"
 	"fmt"
 )
@@ -43,7 +44,20 @@ func (e *permanentError) Unwrap() error { return e.err }
 type PartialError struct{ Resume []byte }
 
 func (e *PartialError) Error() string {
-	return fmt.Sprintf("the part stopped early; it resumes from %x", e.Resume)
+	return "the part stopped early; it resumes from " + ShortHex(e.Resume)
+}
+
+// shortHexBytes is how many bytes of a cursor or key ShortHex shows
+const shortHexBytes = 32
+
+// ShortHex returns b in hex for an error or a log line: whole when it has
+// at most 32 bytes, and otherwise its first 32 bytes followed by "…" and its
+// length, so that a long cursor or key does not fill the message
+func ShortHex(b []byte) string {
+	if len(b) <= shortHexBytes {
+		return hex.EncodeToString(b)
+	}
+	return fmt.Sprintf("%x… (%d bytes)", b[:shortHexBytes], len(b))
 }
 
 // ErrWireEncoding is the error of an entry that breaks its kind's wire
