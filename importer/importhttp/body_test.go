@@ -1,6 +1,7 @@
 package importhttp
 
 import (
+	"bufio"
 	"bytes"
 	"encoding/binary"
 	"errors"
@@ -344,4 +345,77 @@ func TestBodyTrailerLimits(t *testing.T) {
 	_, err = testReadAll(readBody(bytes.NewReader(body), DefaultMaxKeyBytes))
 	require.ErrorContains(t, err, "over the limit")
 	require.True(t, importer.IsPermanent(err), "%v", err)
+}
+
+// TestReadFieldGrowsAsBytesArrive checks that a field's declared length
+// costs memory only as its bytes arrive
+func TestReadFieldGrowsAsBytesArrive(t *testing.T) {
+	// The sender declares 60 MiB and sends 10 bytes
+	br := bufio.NewReader(bytes.NewReader(make([]byte, 10)))
+	buf, _, err := readField(nil, br, 60<<20, maxValueBytes)
+	require.ErrorIs(t, err, errCutOff)
+	require.LessOrEqual(t, cap(buf), 2*minFieldGrowBytes)
+
+	// A field longer than a step is read whole
+	want := bytes.Repeat([]byte("0123456789"), 300000)
+	buf, field, err := readField([]byte("key"), bufio.NewReader(bytes.NewReader(want)), uint64(len(want)), maxValueBytes)
+	require.NoError(t, err)
+	require.Equal(t, want, field)
+	require.Equal(t, "key", string(buf[:3]))
+
+	// A long field is read in a few steps, as the buffer doubles per step,
+	// so it moves only a few times. bufio passes a step's read through to
+	// the reader under it.
+	long := make([]byte, 60<<20)
+	reads := &testCountingReader{r: bytes.NewReader(long)}
+	_, field, err = readField(nil, bufio.NewReader(reads), uint64(len(long)), maxValueBytes)
+	require.NoError(t, err)
+	require.Len(t, field, len(long))
+	require.LessOrEqual(t, reads.n, 8)
+}
+
+// testCountingReader counts the reads of r
+type testCountingReader struct {
+	r io.Reader
+	n int
+}
+
+func (r *testCountingReader) Read(p []byte) (int, error) {
+	r.n++
+	return r.r.Read(p)
+}
+
+func TestExtend(t *testing.T) {
+	t.Run("spare capacity is used first", func(t *testing.T) {
+		buf := make([]byte, 2, 10)
+		got, added := extend(buf, 100, 4)
+		require.Same(t, &buf[0], &got[0], "buf did not move")
+		require.Len(t, got, 10)
+		require.Len(t, added, 8)
+		require.Same(t, &got[2], &added[0], "added follows buf's bytes")
+		got, added = extend(buf, 3, 4)
+		require.Len(t, got, 5, "at most want")
+		require.Len(t, added, 3)
+	})
+	t.Run("a full buffer grows by its capacity", func(t *testing.T) {
+		buf := []byte("0123456789abcdef")
+		got, added := extend(buf, 100, 4)
+		require.GreaterOrEqual(t, cap(got), 32)
+		require.Equal(t, buf, got[:16], "the bytes are kept")
+		require.Len(t, got, min(116, cap(got)))
+		require.Len(t, added, len(got)-16)
+	})
+	t.Run("an empty buffer grows by minGrow for a long field", func(t *testing.T) {
+		got, added := extend(nil, 100, 64)
+		require.GreaterOrEqual(t, cap(got), 64)
+		require.Less(t, cap(got), 100)
+		require.Len(t, got, cap(got))
+		require.Len(t, added, len(got))
+	})
+	t.Run("a short field takes what it needs", func(t *testing.T) {
+		got, added := extend(nil, 10, 64)
+		require.Less(t, cap(got), 64)
+		require.Len(t, got, 10)
+		require.Len(t, added, 10)
+	})
 }

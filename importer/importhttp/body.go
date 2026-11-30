@@ -311,10 +311,18 @@ func readTrailer(br *bufio.Reader, count uint64, maxKeyBytes int) error {
 	}
 }
 
+// minFieldGrowBytes is how much readField's buffer grows by when it is full
+// and smaller than this, unless the rest of the field is shorter. A larger
+// buffer grows by its own size (see extend), so a long field starts with
+// this much and doubles from there.
+const minFieldGrowBytes = 1 << 20
+
 // readField reads a field of n bytes from br and appends it to buf. It
 // returns buf, which may have moved, and the field, a slice of it. A field
 // read earlier into buf stays valid when buf moves, as the old array is not
-// changed. A length over limit is a permanent error.
+// changed. A length over limit is a permanent error. buf grows as the bytes
+// arrive (see extend), so a length that the sender declares and does not
+// send costs at most about twice what it sent.
 func readField(
 	buf []byte,
 	br *bufio.Reader,
@@ -327,11 +335,29 @@ func readField(
 		return buf, nil, importer.PermanentError(fmt.Errorf("the sender sent a field of %d bytes, over the limit of %d", n, limit))
 	}
 	start := len(buf)
-	buf = slices.Grow(buf, int(n))[:start+int(n)]
-	if _, err := io.ReadFull(br, buf[start:]); err != nil {
-		return buf, nil, readError(err)
+	for left := int(n); left > 0; {
+		grown, added := extend(buf, left, minFieldGrowBytes)
+		if _, err := io.ReadFull(br, added); err != nil {
+			return buf, nil, readError(err)
+		}
+		left -= len(added)
+		buf = grown
 	}
 	return buf, buf[start:], nil
+}
+
+// extend returns buf lengthened by at most want bytes, which may have
+// moved, and added, the bytes it added, for the caller to fill. It uses
+// buf's spare capacity when it has any. Otherwise buf grows by want, by at
+// most minGrow, or by its capacity when that is larger: a short field takes
+// what it needs, and a long one makes buf at most double per step, so it
+// moves only a few times.
+func extend(buf []byte, want, minGrow int) (newBuf, added []byte) {
+	if cap(buf) == len(buf) {
+		buf = slices.Grow(buf, max(cap(buf), min(want, minGrow)))
+	}
+	newSize := min(cap(buf), len(buf)+want)
+	return buf[:newSize], buf[len(buf):newSize]
 }
 
 // readError returns the error of a failed read inside a body. The body
