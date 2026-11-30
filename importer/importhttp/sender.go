@@ -2,6 +2,7 @@ package importhttp
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"crypto/subtle"
 	"encoding/base64"
@@ -84,9 +85,11 @@ func WithSenderMaxKeyBytes(n int) SenderOption {
 // Source of each kind it serves, at POST PartPath + kind, to requests that
 // carry token as "Authorization: Bearer <token>". The token must pass
 // CheckToken. The request body is a JSON object with the part's start and
-// end cursors, base64, each optional; without an end the part is open. The sender opens a part with
-// the size hint of WithPartBytes. It drops an entry whose key is over the
-// limit of WithSenderMaxKeyBytes, and logs it.
+// end cursors, base64, each optional; without an end the part is open. The
+// sender opens a part with the size hint of WithPartBytes. It drops an entry
+// whose key is over the limit of WithSenderMaxKeyBytes, and logs it. It
+// sends an open part's end that is over the limit shortened (see shortEnd),
+// and logs it.
 //
 // It answers a request to PartPath + kind with:
 //   - 401 for a request without the token, before anything else;
@@ -175,6 +178,11 @@ func servePart(ctx context.Context, w http.ResponseWriter, r *http.Request, cfg 
 	}
 	defer stream.Close()
 
+	if len(partEnd) > cfg.maxKeyBytes {
+		short := shortEnd(partEnd, cfg.maxKeyBytes)
+		log.Warnw("Shortening a part end that is over the key limit", "kind", kind, "endBytes", len(partEnd), "shortEndBytes", len(short), "limit", cfg.maxKeyBytes)
+		partEnd = short
+	}
 	if partEnd != nil {
 		w.Header().Set(endHeader, base64.RawURLEncoding.EncodeToString(partEnd))
 	}
@@ -283,6 +291,23 @@ func writeResponseBody(ctx context.Context, w io.Writer, flush func() error, ent
 
 // acceptsZstd reports whether the values of an Accept-Encoding header accept
 // zstd: one of them lists it without a quality of 0
+// shortEnd returns a part end of at most maxKeyBytes bytes in place of end,
+// which is longer: end's first maxKeyBytes bytes, with the last byte that is
+// not 0xff raised by one and the bytes after it dropped. The returned end is
+// above end, and every key between the two starts with end's first
+// maxKeyBytes bytes and is longer than maxKeyBytes, so the sender drops it
+// anyway. When those bytes are all 0xff, shortEnd returns nil, an open end.
+func shortEnd(end []byte, maxKeyBytes int) []byte {
+	short := bytes.Clone(end[:maxKeyBytes])
+	for i := len(short) - 1; i >= 0; i-- {
+		if short[i] != 0xff {
+			short[i]++
+			return short[:i+1]
+		}
+	}
+	return nil
+}
+
 func acceptsZstd(values []string) bool {
 	for _, v := range values {
 		for coding := range strings.SplitSeq(v, ",") {

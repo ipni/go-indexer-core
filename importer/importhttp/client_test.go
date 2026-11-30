@@ -137,6 +137,58 @@ func TestClientKeyLimit(t *testing.T) {
 	})
 }
 
+// TestClientLongPartEnd checks that an open part whose planned end is a key
+// over the limit is still read: the sender sends a shortened end, and only
+// the long key is left out
+func TestClientLongPartEnd(t *testing.T) {
+	// The long key is the last key of the first part's sample, so the source
+	// plans the part to end right after it
+	var entries []importer.Entry
+	for i := range 20 {
+		entries = append(entries, importer.Entry{Key: fmt.Appendf(nil, "a%03d", i), Value: []byte("v")})
+	}
+	long := importer.Entry{Key: append([]byte("b"), bytes.Repeat([]byte{'x'}, 5000)...), Value: []byte("v")}
+	entries = append(entries, long)
+	for i := range 200 {
+		entries = append(entries, importer.Entry{Key: fmt.Appendf(nil, "c%03d", i), Value: []byte("v")})
+	}
+	src := &testSliceSource{entries: entries}
+	c := testClient(t, map[importer.Kind]importer.Source{importer.KindSync: src}, WithPartBytes(1<<10))
+
+	// Without the shortened end, the first part ends right after the long key
+	partEnd, _, err := src.OpenStream(t.Context(), importer.KindSync, nil, nil, 1<<10)
+	require.NoError(t, err)
+	require.Equal(t, append(bytes.Clone(long.Key), 0), partEnd)
+
+	parts := importertest.ReadParts(t, rand.New(rand.NewPCG(1, 2)), c, importer.KindSync, 0)
+	want := slices.DeleteFunc(slices.Clone(entries), func(e importer.Entry) bool { return len(e.Key) > DefaultMaxKeyBytes })
+	require.Equal(t, want, importertest.Entries(parts))
+}
+
+func TestShortEnd(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		end  []byte
+		want []byte
+	}{
+		{"last byte raised", []byte("abcdef"), []byte("abd")},
+		{"0xff bytes dropped", []byte{'a', 0xff, 0xff, 'x'}, []byte{'b'}},
+		{"0xff at the cut dropped", []byte{'a', 'b', 0xff, 0xff}, []byte{'a', 'c'}},
+		{"all 0xff is an open end", []byte{0xff, 0xff, 0xff, 'x'}, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			end := bytes.Clone(tc.end)
+			got := shortEnd(end, 3)
+			require.Equal(t, tc.want, got)
+			require.Equal(t, tc.end, end, "the end is not changed")
+			if got != nil {
+				require.Positive(t, bytes.Compare(got, tc.end), "the short end is above the end")
+				require.LessOrEqual(t, len(got), 3)
+			}
+		})
+	}
+}
+
 // TestClientIdleTimeout checks that a part whose sender stops sending ends
 // with a transient error after the idle timeout, and that the time the
 // caller takes between entries does not count
