@@ -40,8 +40,16 @@ type partRequest struct {
 	End   []byte `json:"end,omitempty"`
 }
 
-// maxRequestBytes is the most bytes of a part request's body: two cursors
-const maxRequestBytes = 64 << 10
+// minRequestBytes is the least that a part request's body may hold; see
+// requestBytes
+const minRequestBytes = 64 << 10
+
+// requestBytes is the most bytes of a part request's body for a key limit
+// of maxKeyBytes: room for two cursors of maxKeyBytes+1 bytes in base64 and
+// the JSON around them, and at least minRequestBytes
+func requestBytes(maxKeyBytes int) int64 {
+	return int64(max(2*base64.StdEncoding.EncodedLen(maxKeyBytes+1)+1<<10, minRequestBytes))
+}
 
 // flushInterval is the longest time that the sender keeps entries in its
 // buffers: a source that yields entries slowly still sends data within it,
@@ -162,7 +170,7 @@ func NewSender(sources map[importer.Kind]importer.Source, token string, opts ...
 // request's result. ctx is the request's context with the kind's tag.
 func servePart(ctx context.Context, w http.ResponseWriter, r *http.Request, cfg senderConfig, kind importer.Kind, src importer.Source) string {
 	var req partRequest
-	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, maxRequestBytes)).Decode(&req); err != nil {
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, requestBytes(cfg.maxKeyBytes))).Decode(&req); err != nil {
 		http.Error(w, fmt.Sprintf("cannot read the part request: %v", err), http.StatusBadRequest)
 		return resultRefused
 	}
@@ -204,7 +212,7 @@ func servePart(ctx context.Context, w http.ResponseWriter, r *http.Request, cfg 
 	var status byte
 	if err == nil {
 		drop := func(key []byte) {
-			log.Warnw("Dropping an entry whose key is over the limit", "kind", kind, "keyStart", fmt.Sprintf("%x", key[:min(len(key), 64)]), "keyBytes", len(key), "limit", cfg.maxKeyBytes)
+			log.Warnw("Dropping an entry whose key is over the limit", "kind", kind, "key", importer.ShortHex(key), "keyBytes", len(key), "limit", cfg.maxKeyBytes)
 		}
 		flush := func() error {
 			if err := rc.Flush(); err != nil && !errors.Is(err, http.ErrNotSupported) {

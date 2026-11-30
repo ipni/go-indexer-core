@@ -186,7 +186,17 @@ func TestSenderRefuses(t *testing.T) {
 		require.Equal(t, http.StatusMethodNotAllowed, w.Code)
 	})
 	t.Run("request too large", func(t *testing.T) {
-		w := testPost(t, h, importer.KindSync, partRequest{Start: make([]byte, maxRequestBytes)})
+		w := testPost(t, h, importer.KindSync, partRequest{Start: make([]byte, minRequestBytes)})
+		require.Equal(t, http.StatusBadRequest, w.Code)
+	})
+	t.Run("request with two cursors at a raised key limit", func(t *testing.T) {
+		const limit = 40000
+		h := testNewSender(t, map[importer.Kind]importer.Source{importer.KindSync: &testSource{}}, WithSenderMaxKeyBytes(limit))
+		start := bytes.Repeat([]byte{'a'}, limit+1)
+		end := bytes.Repeat([]byte{'b'}, limit+1)
+		w := testPost(t, h, importer.KindSync, partRequest{Start: start, End: end})
+		require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+		w = testPost(t, h, importer.KindSync, partRequest{Start: append(start, 'a'), End: append(end, bytes.Repeat([]byte{'b'}, 1<<10)...)})
 		require.Equal(t, http.StatusBadRequest, w.Code)
 	})
 }

@@ -147,7 +147,7 @@ func checkEntry(e importer.Entry) error {
 	case len(e.Key) == 0:
 		return importer.PermanentError(errors.New("the source sent an empty key"))
 	case len(e.Value) > maxValueBytes:
-		return importer.PermanentError(fmt.Errorf("the value of key %x has %d bytes, over the limit of %d", e.Key, len(e.Value), maxValueBytes))
+		return importer.PermanentError(fmt.Errorf("the value of key %s has %d bytes, over the limit of %d", importer.ShortHex(e.Key), len(e.Value), maxValueBytes))
 	}
 	return nil
 }
