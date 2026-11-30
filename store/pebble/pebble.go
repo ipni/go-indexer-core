@@ -43,7 +43,12 @@ type store struct {
 	closed        bool
 	comparer      *pebble.Comparer
 	cancelMetrics context.CancelFunc
-	metering      *meteringRunner
+	// metricsDone is closed once the goroutine that reports pebble's
+	// metrics has returned
+	metricsDone chan struct{}
+	metering    *meteringRunner
+	// disableWAL is set for a store opened without a write-ahead log
+	disableWAL bool
 }
 
 // New instantiates a new instance of a store backed by Pebble.
@@ -79,9 +84,14 @@ func New(path string, opts *pebble.Options, o ...Option) (indexer.Interface, err
 		provLock:      newProvidersLock(),
 		comparer:      opts.Comparer,
 		cancelMetrics: cancelFunc,
+		metricsDone:   make(chan struct{}),
+		disableWAL:    opts.DisableWAL,
 	}
 
-	go metrics.ObservePebbleMetrics(metricsContext, metricsReportingInterval, db)
+	go func() {
+		defer close(st.metricsDone)
+		metrics.ObservePebbleMetrics(metricsContext, metricsReportingInterval, db)
+	}()
 
 	if storeOpts.metering != nil {
 		st.startMetering(*storeOpts.metering)
@@ -469,8 +479,10 @@ func (s *store) Close() error {
 	if s.metering != nil {
 		s.metering.stop()
 	}
-	// Stop reporting pebble metrics.
+	// Stop reporting pebble metrics, and wait until the reporter no longer
+	// reads the DB
 	s.cancelMetrics()
+	<-s.metricsDone
 
 	// Close also performs a flush.
 	return s.db.Close()
