@@ -44,6 +44,7 @@ type store struct {
 	comparer      *pebble.Comparer
 	cancelMetrics context.CancelFunc
 	metering      *meteringRunner
+	debugServer   *debugServer
 }
 
 // New instantiates a new instance of a store backed by Pebble.
@@ -79,6 +80,15 @@ func New(path string, opts *pebble.Options, o ...Option) (indexer.Interface, err
 		provLock:      newProvidersLock(),
 		comparer:      opts.Comparer,
 		cancelMetrics: cancelFunc,
+	}
+
+	if storeOpts.debugServer != nil {
+		st.debugServer = newDebugServer(db, storeOpts.debugServer.Token)
+		if err := st.debugServer.start(storeOpts.debugServer.ListenAddr); err != nil {
+			cancelFunc()
+			_ = db.Close()
+			return nil, err
+		}
 	}
 
 	go metrics.ObservePebbleMetrics(metricsContext, metricsReportingInterval, db)
@@ -464,6 +474,11 @@ func (s *store) Close() error {
 		return nil
 	}
 	s.closed = true
+	// Stop the debug server first. It waits for the scans in progress to
+	// close their iterators, which must happen before the DB closes.
+	if s.debugServer != nil {
+		s.debugServer.stop()
+	}
 	// Stop metering before closing the DB. Keep the pointer so concurrent
 	// Metering* callers see a stopped runner instead of a nil race.
 	if s.metering != nil {
