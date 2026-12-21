@@ -52,7 +52,11 @@ func (s *memoryStore) Get(m multihash.Multihash) ([]indexer.Value, bool, error) 
 
 	ret := make([]indexer.Value, len(vals))
 	for i, v := range vals {
-		ret[i] = *v
+		ret[i] = indexer.Value{
+			ProviderID:    v.ProviderID,
+			ContextID:     bytes.Clone(v.ContextID),
+			MetadataBytes: bytes.Clone(v.MetadataBytes),
+		}
 	}
 
 	return ret, true, nil
