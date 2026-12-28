@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"sync"
 	"time"
 
 	"github.com/cockroachdb/pebble/v2"
@@ -37,9 +38,14 @@ type store struct {
 	// Note, pebble is using a zero-copy variation of marshaller to allow optimizations in
 	// cases where the value need not to be copied. The root level binary codec copies on
 	// unmarshal every time.
-	vcodec        *codec
-	p             *pool
-	provLock      *providersLock
+	vcodec   *codec
+	p        *pool
+	provLock *providersLock
+	// putLock is held shared while a Put commits, and exclusively while the
+	// metering cleanup checks that multihash keys have no live slots and
+	// deletes them. Every write that adds a slot to a multihash key must
+	// commit under it.
+	putLock       sync.RWMutex
 	closed        bool
 	comparer      *pebble.Comparer
 	cancelMetrics context.CancelFunc
@@ -213,6 +219,10 @@ func (s *store) Put(v indexer.Value, mhs ...multihash.Multihash) error {
 		return err
 	}
 
+	// Only the commit needs the lock: the merges above are blind writes that
+	// take effect when the batch commits.
+	s.putLock.RLock()
+	defer s.putLock.RUnlock()
 	return b.Commit(pebble.NoSync)
 }
 

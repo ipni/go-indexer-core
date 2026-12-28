@@ -68,14 +68,16 @@ var (
 	MeteringBatchStartedAt        = stats.Float64("core/metering/batch_started_at", "Unix timestamp when the current metering batch started. Zero when no batch is running", stats.UnitDimensionless)
 	MeteringBatchDurationMs       = stats.Float64("core/metering/batch_duration_ms", "Duration of a committed metering batch in milliseconds, excluding the pause before the next batch", stats.UnitMilliseconds)
 
-	// Cleanup counters count what this process has merge-deleted. They start at
+	// Cleanup counters count what this process has deleted. They start at
 	// zero when the process starts and are not restored from a previous scan.
-	// Byte counters are logical sizes of committed merge-deletes, not disk space
+	// Byte counters are logical sizes of committed deletes, not disk space
 	// reclaimed: Pebble frees space when compaction applies the deletes.
-	MeteringCleanupSlots       = stats.Int64("core/metering/cleanup_slots", "Value-key slots merge-deleted by metering cleanup in this process", stats.UnitDimensionless)
-	MeteringCleanupMultihashes = stats.Int64("core/metering/cleanup_multihashes", "Multihash keys removed by metering cleanup in this process. Zero while emptied keys are kept in the store", stats.UnitDimensionless)
-	MeteringCleanupKeyBytes    = stats.Int64("core/metering/cleanup_key_bytes", "Key bytes of multihash keys removed by metering cleanup in this process. Zero while emptied keys are kept in the store", stats.UnitBytes)
-	MeteringCleanupValueBytes  = stats.Int64("core/metering/cleanup_value_bytes", "Packed value bytes of slots merge-deleted by metering cleanup in this process. A logical size, not disk space reclaimed; compaction frees space later", stats.UnitBytes)
+	MeteringCleanupSlots           = stats.Int64("core/metering/cleanup_slots", "Value-key slots deleted by metering cleanup in this process", stats.UnitDimensionless)
+	MeteringCleanupMultihashes     = stats.Int64("core/metering/cleanup_multihashes", "Multihash keys removed by metering cleanup in this process", stats.UnitDimensionless)
+	MeteringCleanupKeyBytes        = stats.Int64("core/metering/cleanup_key_bytes", "Key bytes of multihash keys removed by metering cleanup in this process", stats.UnitBytes)
+	MeteringCleanupValueBytes      = stats.Int64("core/metering/cleanup_value_bytes", "Packed value bytes of slots deleted by metering cleanup in this process. A logical size, not disk space reclaimed; compaction frees space later", stats.UnitBytes)
+	MeteringCleanupMultihashesKept = stats.Int64("core/metering/cleanup_multihashes_kept", "Multihash keys that metering cleanup in this process queued for deletion but kept, because they were no longer empty when checked again. Usually a new advertisement added a slot", stats.UnitDimensionless)
+	MeteringCleanupLockMs          = stats.Float64("core/metering/cleanup_lock_ms", "Time metering cleanup blocked new advertisements to check and delete one group of multihash keys, in milliseconds", stats.UnitMilliseconds)
 
 	MeteringProviderMultihashes = stats.Int64("core/metering/provider_multihashes", "Distinct multihashes per provider from the latest metering scan", stats.UnitDimensionless)
 )
@@ -304,6 +306,17 @@ var (
 		Aggregation: view.Sum(),
 	}
 
+	meteringCleanupMultihashesKeptView = &view.View{
+		Measure:     MeteringCleanupMultihashesKept,
+		Aggregation: view.Sum(),
+	}
+	meteringCleanupLockMsView = &view.View{
+		Measure: MeteringCleanupLockMs,
+		Aggregation: view.Distribution(
+			0.5, 1, 2.5, 5, 10, 25, 50, 100, 250, 500, 1_000, 5_000,
+		),
+	}
+
 	// Per-provider series. One time series per provider for each view. Do not
 	// register these unless the operator has a bounded provider set.
 	meteringProviderMultihashesView = &view.View{
@@ -372,6 +385,8 @@ var MeteringViews = []*view.View{
 	meteringCleanupMultihashesView,
 	meteringCleanupKeyBytesView,
 	meteringCleanupValueBytesView,
+	meteringCleanupMultihashesKeptView,
+	meteringCleanupLockMsView,
 }
 
 // MeteringProviderViews are OpenCensus views labeled by provider. Registering

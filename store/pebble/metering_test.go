@@ -433,10 +433,15 @@ func TestMeteringCleanupPutBeforeBatchCommit(t *testing.T) {
 			s := openStoppedMetered(t, t.TempDir(), MeteringConfig{BatchSize: 1, TimeFill: 1, Cleanup: true})
 			r := s.metering
 
-			pid := random.Peers(1)[0]
+			peers := random.Peers(2)
+			pid := peers[0]
 			ctxID := []byte("ctx")
 			mh := random.Multihashes(1)[0]
 			putValue(t, s, pid, ctxID, []byte("old"), mh)
+			// A live slot of another provider keeps the key, so the scan
+			// merge-deletes the removed slot alone
+			other := indexer.Value{ProviderID: peers[1], ContextID: ctxID, MetadataBytes: []byte("other")}
+			require.NoError(t, s.Put(other, mh))
 
 			keygen := s.p.leaseBlake3Keyer()
 			mhk, err := keygen.multihashKey(mh)
@@ -459,13 +464,15 @@ func TestMeteringCleanupPutBeforeBatchCommit(t *testing.T) {
 			t.Cleanup(func() { require.NoError(t, b.Close()) })
 			counters := &multihashScanCounters{providers: make(map[string]*indexer.ProviderStats)}
 			var cleaned cleanupTally
+			var removalCandidates [][]byte
 			require.NoError(t, r.countMultihashScanRecord(
 				counters, key, value,
 				make(map[string]struct{}),
 				make(map[string]peer.ID),
-				b, &cleaned,
+				b, &cleaned, &removalCandidates,
 			))
 			require.EqualValues(t, 1, cleaned.slots)
+			require.Empty(t, removalCandidates)
 
 			// The provider advertises the context again, then the scan
 			// batch commits
@@ -478,7 +485,7 @@ func TestMeteringCleanupPutBeforeBatchCommit(t *testing.T) {
 				values, found, err := s.Get(mh)
 				require.NoError(t, err)
 				require.True(t, found)
-				require.Equal(t, []indexer.Value{want}, values)
+				require.ElementsMatch(t, []indexer.Value{want, other}, values)
 			}
 			requireWant()
 			require.NoError(t, s.db.Compact(t.Context(), []byte{0}, []byte{0xff}, false))
@@ -502,52 +509,35 @@ func TestMeteringCleanupRemovesDeadProvider(t *testing.T) {
 	require.Empty(t, report.Providers)
 	require.EqualValues(t, 2, meteringSum(t, "core/metering/cleanup_slots"))
 	require.EqualValues(t, 2*marshalledValueKeyLength, meteringSum(t, "core/metering/cleanup_value_bytes"))
-	// Removed slots count as cleaned. Each multihash counts as cleaned when the
-	// merge deletes its key, and as deleted when the emptied key stays.
-	require.Zero(t, report.Totals.Deleted.Slots)
-	require.Zero(t, report.Totals.Deleted.ValueBytes)
-	if deleteEmptyKeys {
-		require.Zero(t, report.Totals.Deleted.Entries)
-		require.EqualValues(t, 2, meteringSum(t, "core/metering/cleanup_multihashes"))
-		require.Greater(t, meteringSum(t, "core/metering/cleanup_key_bytes"), float64(0))
-	} else {
-		require.EqualValues(t, 2, report.Totals.Deleted.Entries)
-		require.Greater(t, report.Totals.Deleted.KeyBytes, uint64(0))
-		require.Zero(t, meteringSum(t, "core/metering/cleanup_multihashes"))
-		require.Zero(t, meteringSum(t, "core/metering/cleanup_key_bytes"))
-	}
+	// Removed slots and multihashes count as cleaned, not in the totals
+	require.Zero(t, report.Totals.Deleted)
+	require.EqualValues(t, 2, meteringSum(t, "core/metering/cleanup_multihashes"))
+	require.EqualValues(t, 2+len(mhs[0])+len(mhs[1]), meteringSum(t, "core/metering/cleanup_key_bytes"))
 	for _, mh := range mhs {
 		_, found, err := s.Get(mh)
 		require.NoError(t, err)
 		require.False(t, found)
 	}
 
-	// The merge result is an empty value. The next scan counts those keys as
-	// deleted multihashes.
+	// The next scan finds nothing left
 	first, err := pm.MeteringScanStatus(context.Background(), nil)
 	require.NoError(t, err)
 	waitPastScanID(t, first.ScanID)
 	triggerWhenIdle(t, pm)
-	deadline := time.Now().Add(5 * time.Second)
-	var second *indexer.AllStatsReport
-	for time.Now().Before(deadline) {
+	var scanErr string
+	require.Eventually(t, func() bool {
 		st, err := pm.MeteringScanStatus(context.Background(), nil)
-		require.NoError(t, err)
-		require.Empty(t, st.Error)
-		if st.ScanID != first.ScanID && st.State == indexer.ScanStateDone {
-			second, err = pm.MeteringAllStats(context.Background(), nil)
-			require.NoError(t, err)
-			break
+		if err != nil {
+			scanErr = err.Error()
+			return true
 		}
-		time.Sleep(5 * time.Millisecond)
-	}
-	require.NotNil(t, second)
-	require.EqualValues(t, 2, second.Totals.Deleted.Entries)
-	require.Zero(t, second.Totals.Deleted.Slots)
-	require.Zero(t, second.Totals.Active.Entries)
-	require.Greater(t, second.Totals.Deleted.KeyBytes, uint64(0))
-	// The scan that emptied the keys already counted them as deleted
-	require.Equal(t, report.Totals, second.Totals)
+		scanErr = st.Error
+		return scanErr != "" || st.ScanID != first.ScanID && st.State == indexer.ScanStateDone
+	}, 5*time.Second, 5*time.Millisecond)
+	require.Empty(t, scanErr)
+	second, err := pm.MeteringAllStats(context.Background(), nil)
+	require.NoError(t, err)
+	require.Equal(t, indexer.StoreTotals{}, second.Totals)
 }
 
 // The deleted gauges keep the latest completed scan while the next scan
