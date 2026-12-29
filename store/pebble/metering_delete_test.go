@@ -9,6 +9,7 @@ import (
 	"strconv"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/cockroachdb/pebble/v2"
 	"github.com/ipfs/go-test/random"
@@ -131,6 +132,70 @@ func TestMeteringKeepsRemovedMultihashesWithoutCleanup(t *testing.T) {
 	require.EqualValues(t, 4, totals.Deleted.Entries)
 	require.EqualValues(t, 3, totals.Deleted.Slots)
 	require.ElementsMatch(t, append(mhs, empty), storedMultihashes(t, s))
+}
+
+func lockTimes(t *testing.T, name string) *view.DistributionData {
+	t.Helper()
+	rows, err := view.RetrieveData(name)
+	require.NoError(t, err)
+	require.Len(t, rows, 1)
+	return rows[0].Data.(*view.DistributionData)
+}
+
+func TestPutLockWaitMetric(t *testing.T) {
+	registerMeteringViews(t)
+	s := openStoppedMetered(t, t.TempDir(), deleteKeysConfig)
+	provider := random.Peers(1)[0]
+	mhs := random.Multihashes(2)
+
+	// A Put that does not have to wait is counted too
+	putValue(t, s, provider, []byte("a"), []byte("m"), mhs[0])
+	require.EqualValues(t, 1, lockTimes(t, "core/metering/put_lock_wait_ms").Count)
+
+	s.putLock.Lock()
+	done := make(chan error, 1)
+	go func() {
+		done <- s.Put(indexer.Value{ProviderID: provider, ContextID: []byte("b"), MetadataBytes: []byte("m")}, mhs[1])
+	}()
+	// Far longer than the Put needs to reach the lock
+	time.Sleep(200 * time.Millisecond)
+	s.putLock.Unlock()
+	require.NoError(t, <-done)
+
+	waits := lockTimes(t, "core/metering/put_lock_wait_ms")
+	require.EqualValues(t, 2, waits.Count)
+	require.Greater(t, waits.Max, 10.0)
+}
+
+func TestMeteringCleanupLockMetrics(t *testing.T) {
+	if deleteEmptyKeys {
+		t.Skip("the scan leaves the delete to Pebble")
+	}
+	registerMeteringViews(t)
+	s := openStoppedMetered(t, t.TempDir(), deleteKeysConfig)
+	provider := random.Peers(1)[0]
+	putValue(t, s, provider, []byte("a"), []byte("m"), random.Multihashes(1)...)
+	require.NoError(t, s.RemoveProvider(t.Context(), provider))
+
+	// Hold the lock as a Put does while it commits
+	s.putLock.RLock()
+	done := make(chan error, 1)
+	go func() {
+		done <- s.metering.runMultihashScan(t.Context(), nil)
+	}()
+	// Far longer than the scan needs to reach the lock
+	time.Sleep(200 * time.Millisecond)
+	s.putLock.RUnlock()
+	require.NoError(t, <-done)
+
+	waits := lockTimes(t, "core/metering/cleanup_lock_wait_ms")
+	require.EqualValues(t, 1, waits.Count)
+	require.Greater(t, waits.Max, 10.0)
+	// The total covers the wait and the work after it. They are equal when the
+	// clock is too coarse to see the work, as on Windows.
+	total := lockTimes(t, "core/metering/cleanup_lock_ms")
+	require.EqualValues(t, 1, total.Count)
+	require.GreaterOrEqual(t, total.Max, waits.Max)
 }
 
 // The scan reads keys without live slots, and some change before it deletes them.

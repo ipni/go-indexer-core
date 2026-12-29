@@ -65,6 +65,7 @@ func (r *meteringRunner) removeCandidateBatch(
 	lockStart := time.Now()
 	r.putLock.Lock()
 	defer r.putLock.Unlock()
+	lockWaitMs := metrics.MsecSince(lockStart)
 
 	// The iterator reads the store as of its creation, so it is opened under
 	// the lock
@@ -118,6 +119,7 @@ func (r *meteringRunner) removeCandidateBatch(
 		metrics.MeteringCleanupKeyBytes.M(int64(deletedKeyBytes)),
 		metrics.MeteringCleanupMultihashesKept.M(int64(kept)),
 		metrics.MeteringCleanupLockMs.M(metrics.MsecSince(lockStart)),
+		metrics.MeteringCleanupLockWaitMs.M(lockWaitMs),
 	)
 	return nil
 }
