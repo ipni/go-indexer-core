@@ -77,7 +77,12 @@ var (
 	MeteringCleanupKeyBytes        = stats.Int64("core/metering/cleanup_key_bytes", "Key bytes of multihash keys removed by metering cleanup in this process", stats.UnitBytes)
 	MeteringCleanupValueBytes      = stats.Int64("core/metering/cleanup_value_bytes", "Packed value bytes of slots deleted by metering cleanup in this process. A logical size, not disk space reclaimed; compaction frees space later", stats.UnitBytes)
 	MeteringCleanupMultihashesKept = stats.Int64("core/metering/cleanup_multihashes_kept", "Multihash keys that metering cleanup in this process queued for deletion but kept, because they were no longer empty when checked again. Usually a new advertisement added a slot", stats.UnitDimensionless)
-	MeteringCleanupLockMs          = stats.Float64("core/metering/cleanup_lock_ms", "Time metering cleanup blocked new advertisements to check and delete one group of multihash keys, in milliseconds", stats.UnitMilliseconds)
+	MeteringCleanupLockMs          = stats.Float64("core/metering/cleanup_lock_ms", "Time metering cleanup blocked new advertisements to check and delete one group of multihash keys, including the wait in cleanup_lock_wait_ms, in milliseconds", stats.UnitMilliseconds)
+	MeteringCleanupLockWaitMs      = stats.Float64("core/metering/cleanup_lock_wait_ms", "Time metering cleanup waited for running Puts to commit before it could check one group of multihash keys, in milliseconds", stats.UnitMilliseconds)
+
+	// MeteringPutLockWaitMs is recorded with cleanup off too. The waits are then
+	// close to zero.
+	MeteringPutLockWaitMs = stats.Float64("core/metering/put_lock_wait_ms", "Time a Put waited for metering cleanup to let it commit, in milliseconds", stats.UnitMilliseconds)
 
 	MeteringProviderMultihashes = stats.Int64("core/metering/provider_multihashes", "Distinct multihashes per provider from the latest metering scan", stats.UnitDimensionless)
 )
@@ -316,6 +321,20 @@ var (
 			0.5, 1, 2.5, 5, 10, 25, 50, 100, 250, 500, 1_000, 5_000,
 		),
 	}
+	meteringCleanupLockWaitMsView = &view.View{
+		Measure: MeteringCleanupLockWaitMs,
+		// The first bucket holds the groups that did not have to wait
+		Aggregation: view.Distribution(
+			0.01, 0.1, 0.5, 1, 2.5, 5, 10, 25, 50, 100, 250, 500, 1_000, 5_000,
+		),
+	}
+	meteringPutLockWaitMsView = &view.View{
+		Measure: MeteringPutLockWaitMs,
+		// The first bucket holds the Puts that did not have to wait
+		Aggregation: view.Distribution(
+			0.01, 0.1, 0.5, 1, 2.5, 5, 10, 25, 50, 100, 250, 500, 1_000, 5_000,
+		),
+	}
 
 	// Per-provider series. One time series per provider for each view. Do not
 	// register these unless the operator has a bounded provider set.
@@ -387,6 +406,8 @@ var MeteringViews = []*view.View{
 	meteringCleanupValueBytesView,
 	meteringCleanupMultihashesKeptView,
 	meteringCleanupLockMsView,
+	meteringCleanupLockWaitMsView,
+	meteringPutLockWaitMsView,
 }
 
 // MeteringProviderViews are OpenCensus views labeled by provider. Registering

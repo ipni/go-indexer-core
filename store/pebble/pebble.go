@@ -16,6 +16,7 @@ import (
 	"github.com/ipni/go-indexer-core/metrics"
 	"github.com/libp2p/go-libp2p/core/peer"
 	"github.com/multiformats/go-multihash"
+	"go.opencensus.io/stats"
 )
 
 const (
@@ -221,8 +222,11 @@ func (s *store) Put(v indexer.Value, mhs ...multihash.Multihash) error {
 
 	// Only the commit needs the lock: the merges above are blind writes that
 	// take effect when the batch commits.
+	lockStart := time.Now()
 	s.putLock.RLock()
+	stats.Record(ctx, metrics.MeteringPutLockWaitMs.M(metrics.MsecSince(lockStart)))
 	defer s.putLock.RUnlock()
+
 	return b.Commit(pebble.NoSync)
 }
 
