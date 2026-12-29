@@ -18,11 +18,12 @@ import (
 
 // meteringRunner walks the pebble store in the background and keeps per-provider counters.
 type meteringRunner struct {
-	db     *pebble.DB
-	vcodec *codec
-	cfg    MeteringConfig
-	cancel context.CancelFunc
-	wg     sync.WaitGroup
+	db      *pebble.DB
+	vcodec  *codec
+	putLock *sync.RWMutex
+	cfg     MeteringConfig
+	cancel  context.CancelFunc
+	wg      sync.WaitGroup
 
 	// scanCancel is the current scan's context cancel, or nil when no scan is
 	// running. A new WithCancelCause context is created for each scan so a
@@ -40,6 +41,7 @@ func (s *store) startMetering(cfg MeteringConfig) {
 	r := &meteringRunner{
 		db:      s.db,
 		vcodec:  s.vcodec,
+		putLock: &s.putLock,
 		cfg:     cfg,
 		cancel:  cancel,
 		trigger: make(chan struct{}, 1),
@@ -246,6 +248,7 @@ func (r *meteringRunner) runMultihashScan(
 			metrics.MeteringCleanupMultihashes.M(0),
 			metrics.MeteringCleanupKeyBytes.M(0),
 			metrics.MeteringCleanupValueBytes.M(0),
+			metrics.MeteringCleanupMultihashesKept.M(0),
 		)
 	}
 
@@ -304,6 +307,11 @@ func batchSleep(elapsed time.Duration, fill float64) time.Duration {
 
 // runMultihashScanBatch reads one batch of multihash keys, adds them to
 // counters, and commits the cursor together with the updated totals.
+//
+// With Cleanup, the merge-deletes of the removed slots are part of that commit.
+// The multihashes they leave empty are deleted after it, together with their own
+// update of the totals. Empty keys that a failure leaves behind are deleted by
+// the next scan.
 func (r *meteringRunner) runMultihashScanBatch(
 	ctx context.Context,
 	progress *multihashScanProgressRecord,
@@ -345,6 +353,7 @@ func (r *meteringRunner) runMultihashScanBatch(
 	modifiedProviderContext := make(map[string]struct{})
 
 	var cleaned cleanupTally
+	var removalCandidates [][]byte
 	keysRead := 0
 	var bytesRead uint64
 	var lastKey []byte
@@ -367,6 +376,7 @@ func (r *meteringRunner) runMultihashScanBatch(
 			providerIDByHash,
 			b,
 			&cleaned,
+			&removalCandidates,
 		); err != nil {
 			return false, err
 		}
@@ -399,15 +409,23 @@ func (r *meteringRunner) runMultihashScanBatch(
 	if err := b.Commit(pebble.NoSync); err != nil {
 		return false, err
 	}
+	stats.Record(context.Background(),
+		metrics.MeteringCleanupSlots.M(int64(cleaned.slots)),
+		metrics.MeteringCleanupMultihashes.M(int64(cleaned.multihashes)),
+		metrics.MeteringCleanupKeyBytes.M(int64(cleaned.keyBytes)),
+		metrics.MeteringCleanupValueBytes.M(int64(cleaned.valueBytes)),
+	)
+
+	// The merge-deletes are committed, so a candidate reads as empty now
+	// unless a Put added a slot
+	if err := r.removeCandidates(ctx, removalCandidates, progress.ScanID, counters); err != nil {
+		return false, err
+	}
 
 	now := time.Now()
 	stats.Record(context.Background(),
 		metrics.MeteringBatchesFinished.M(1),
 		metrics.MeteringBatchDurationMs.M(float64(now.Sub(batchStart).Milliseconds())),
-		metrics.MeteringCleanupSlots.M(int64(cleaned.slots)),
-		metrics.MeteringCleanupMultihashes.M(int64(cleaned.multihashes)),
-		metrics.MeteringCleanupKeyBytes.M(int64(cleaned.keyBytes)),
-		metrics.MeteringCleanupValueBytes.M(int64(cleaned.valueBytes)),
 	)
 	r.recordScanProgress(progress, counters, now)
 
@@ -426,8 +444,13 @@ func (r *meteringRunner) runMultihashScanBatch(
 // provider on the key remains.
 //
 // With Cleanup set, a slot whose value record is gone is merge-deleted into
-// the batch and is not counted. The value-key buffer is switched to the delete
-// prefix for that merge and restored before this call returns.
+// the batch and is not counted.
+//
+// A key that Cleanup leaves without slots is not counted either when
+// deleteEmptyKeys is set, because Pebble drops it. Otherwise it is counted as
+// Deleted and appended to removalCandidates. The caller deletes the candidates
+// that are still empty once the merge-deletes are committed, and takes them out
+// of the totals.
 func (r *meteringRunner) countMultihashScanRecord(
 	counters *multihashScanCounters,
 	key, value []byte,
@@ -435,6 +458,7 @@ func (r *meteringRunner) countMultihashScanRecord(
 	providerIDByHash map[string]peer.ID,
 	cleanupBatch *pebble.Batch,
 	cleaned *cleanupTally,
+	removalCandidates *[][]byte,
 ) error {
 	if len(key) == 0 || keyPrefix(key[0]) != multihashKeyPrefix {
 		return nil
@@ -454,8 +478,11 @@ func (r *meteringRunner) countMultihashScanRecord(
 	// returns an empty value only while deleteEmptyKeys is false; otherwise
 	// compaction drops it. A non-empty value lands here too when every packed
 	// key has an unexpected prefix. Deleted counts that leftover key, including
-	// its key and value bytes.
+	// its key and value bytes. Cleanup deletes it only if the value is empty.
 	if len(vks.keys) == 0 {
+		if !deleteEmptyKeys && r.cfg.Cleanup && len(value) == 0 {
+			*removalCandidates = append(*removalCandidates, slices.Clone(key))
+		}
 		counters.totals.Deleted.Entries++
 		counters.totals.Deleted.KeyBytes += uint64(len(key))
 		counters.totals.Deleted.ValueBytes += uint64(len(value))
@@ -463,7 +490,8 @@ func (r *meteringRunner) countMultihashScanRecord(
 	}
 
 	liveSlots := 0
-	removedSlots := 0
+	// Slots that Cleanup removes. They point into vks.
+	var removed [][]byte
 	providersInMultihash := make(map[string]struct{}, len(vks.keys))
 	for _, valueKey := range vks.keys {
 		providerHash := providerHashFromValueKey(valueKey.buf)
@@ -486,10 +514,7 @@ func (r *meteringRunner) countMultihashScanRecord(
 		// context gets a new token and so a new value key. The merge-delete
 		// names only the old key, so it cannot remove a re-added slot.
 		if r.cfg.Cleanup && deletedContext {
-			if err = mergeDeleteSlot(cleanupBatch, key, valueKey.buf); err != nil {
-				return err
-			}
-			removedSlots++
+			removed = append(removed, valueKey.buf)
 			continue
 		}
 
@@ -524,56 +549,52 @@ func (r *meteringRunner) countMultihashScanRecord(
 		}
 	}
 
-	// Slots removed this pass count as cleaned, not in the totals. The
-	// multihash key counts as cleaned when the merge deletes it, and as
-	// deleted when it stays in the store without live slots. Without Cleanup
-	// nothing is removed, so every slot is kept.
-	removedBytes := removedSlots * marshalledValueKeyLength
-	cleaned.slots += uint64(removedSlots)
+	// Enqueue the removal of these slots: a merge with the delete prefix takes
+	// the slot out of the multihash once the batch commits. The slots are not
+	// read again, so the prefix is changed in place. Merge copies the bytes.
+	for _, valueKey := range removed {
+		valueKey[0] = byte(mergeDeleteValueKeyPrefix)
+		if err := cleanupBatch.Merge(key, valueKey, nil); err != nil {
+			return err
+		}
+	}
+
+	// Slots removed this pass count as cleaned, not in the totals. Without
+	// Cleanup nothing is removed, so every slot is kept.
+	removedBytes := len(removed) * marshalledValueKeyLength
+	cleaned.slots += uint64(len(removed))
 	cleaned.valueBytes += uint64(removedBytes)
 
-	keptSlots := len(vks.keys) - removedSlots
-	var bucket *indexer.EntryMeters
+	if len(removed) == len(vks.keys) {
+		if deleteEmptyKeys {
+			// Compaction drops the key when it applies the merge-deletes
+			cleaned.multihashes++
+			cleaned.keyBytes += uint64(len(key))
+			return nil
+		}
+		// The empty key counts as Deleted below until the caller deletes it
+		*removalCandidates = append(*removalCandidates, slices.Clone(key))
+	}
 
-	switch {
-	case keptSlots == 0 && deleteEmptyKeys:
-		// Multihash entry will be removed from the store by compaction
-		cleaned.multihashes++
-		cleaned.keyBytes += uint64(len(key))
-		return nil
-
-	case liveSlots > 0:
+	bucket := &counters.totals.Deleted
+	if liveSlots > 0 {
 		bucket = &counters.totals.Active
-
-	default:
-		bucket = &counters.totals.Deleted
 	}
 
 	bucket.Entries++
 	bucket.KeyBytes += uint64(len(key))
 	bucket.ValueBytes += uint64(len(value) - removedBytes)
-	bucket.Slots += uint64(keptSlots)
+	bucket.Slots += uint64(len(vks.keys) - len(removed))
 	return nil
 }
 
-// cleanupTally is how much of one batch was merge-deleted. These amounts are
-// added to the process cleanup counters after the batch commits.
+// cleanupTally is how much one write batch deletes. These amounts are added to
+// the process cleanup counters after the batch commits.
 type cleanupTally struct {
 	slots       uint64
 	multihashes uint64
 	keyBytes    uint64
 	valueBytes  uint64
-}
-
-// mergeDeleteSlot records a merge-delete of valueKey from multihashKey.
-// The valueKey prefix is switched for the merge and restored before return.
-// The batch copies both buffers before returning.
-func mergeDeleteSlot(batch *pebble.Batch, multihashKey, valueKey []byte) error {
-	prefix := valueKey[0]
-	valueKey[0] = byte(mergeDeleteValueKeyPrefix)
-	err := batch.Merge(multihashKey, valueKey, nil)
-	valueKey[0] = prefix
-	return err
 }
 
 // finishMultihashScan stores this scan as the latest completed result and deletes older scan rows.
