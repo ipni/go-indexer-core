@@ -8,14 +8,14 @@ require (
 	github.com/ipfs/go-cid v0.6.2
 	github.com/ipfs/go-log/v2 v2.9.2
 	github.com/ipfs/go-test v0.4.1
-	github.com/ipni/go-libipni v0.10.0
+	github.com/ipni/go-libipni v0.10.1
 	github.com/libp2p/go-libp2p v0.51.0
 	github.com/mr-tron/base58 v1.3.1
 	github.com/multiformats/go-multihash v0.3.0
 	github.com/multiformats/go-varint v0.1.0
 	github.com/stretchr/testify v1.12.1
 	go.opencensus.io v0.24.0
-	lukechampine.com/blake3 v1.4.1
+	lukechampine.com/blake3 v1.5.3
 )
 
 require (
